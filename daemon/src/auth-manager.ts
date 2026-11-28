@@ -52,6 +52,12 @@ export class AuthManager {
   constructor(
     private readonly loginFn: LoginFn,
     private readonly emitFn: EmitFn,
+    /**
+     * Called after `auth.completed` is emitted, with the provider that now has
+     * credentials.  The login has already succeeded, so this is the daemon's
+     * chance to do what a first sign-in unlocks; it must not throw.
+     */
+    private readonly onCompleted?: (providerId: string) => void,
   ) {}
 
   /**
@@ -152,6 +158,7 @@ export class AuthManager {
           loginId,
           providerId,
         } satisfies AuthCompletedEvent);
+        this.onCompleted?.(providerId);
       })
       .catch((err: unknown) => {
         // If the session was already removed by cancel(), stay quiet.

@@ -21,7 +21,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Harness, MemoryStorage, createRegistry } from "@earendil-works/pi-durable";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { createTestModels } from "../src/models.js";
+import { TEST_BOT_MODEL, createTestModels } from "../src/models.js";
 import { DaemonCore } from "../src/daemon-core.js";
 import { buildWebToolsExtensionForTest } from "../src/web-tools.js";
 import type { ProtocolEvent } from "../src/protocol.js";
@@ -110,6 +110,11 @@ describe("item 8 – faux tool call through real harness and web-tools adapter",
       // enableIntro=false: this test queues two faux responses for a tool-call
       // round trip; the intro must not consume the first one.
       false,
+      undefined,
+      undefined,
+      TEST_BOT_MODEL,
+      undefined, // memory
+      false, // createPrimaryBot
     );
     await core.start();
 

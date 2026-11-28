@@ -18,6 +18,10 @@ public struct AppFeature {
         public var daemonStatus: DaemonStatus = .connecting
         public var helloResult: HelloResult?
         public var unreadCounts: [String: Int] = [:]
+        /// Ids of the bot-to-bot requests this app has already accounted for — the ones its
+        /// chat's history showed and the ones it has seen arrive. A request marks its chat
+        /// unread once, however many times the daemon re-sends it.
+        public var seenBotRequestIDs: Set<String> = []
         public var isAppActive: Bool = true
         /// Per-bot activity state for the sidebar activity indicator.
         public var botActivities: [String: BotActivity] = [:]
@@ -34,6 +38,7 @@ public struct AppFeature {
         @Presents public var newBot: NewBotFeature.State?
         @Presents public var login: LoginFeature.State?
         @Presents public var connectors: ConnectorsFeature.State?
+        @Presents public var botDetails: BotDetailsFeature.State?
 
         public enum DaemonStatus: Equatable {
             case connecting
@@ -54,10 +59,12 @@ public struct AppFeature {
             isLaunched: Bool = false,
             isSignedIn: Bool = false,
             hasLoadedBots: Bool = false,
+            seenBotRequestIDs: Set<String> = [],
             chat: ChatFeature.State? = nil,
             newBot: NewBotFeature.State? = nil,
             login: LoginFeature.State? = nil,
-            connectors: ConnectorsFeature.State? = nil
+            connectors: ConnectorsFeature.State? = nil,
+            botDetails: BotDetailsFeature.State? = nil
         ) {
             self.bots = bots
             self.selectedBotID = selectedBotID
@@ -69,10 +76,12 @@ public struct AppFeature {
             self.isLaunched = isLaunched
             self.isSignedIn = isSignedIn
             self.hasLoadedBots = hasLoadedBots
+            self.seenBotRequestIDs = seenBotRequestIDs
             self.chat = chat
             self.newBot = newBot
             self.login = login
             self.connectors = connectors
+            self.botDetails = botDetails
         }
 
         /// Whether the "Create a bot" tip should show: signed in, bot list loaded, no bots.
@@ -109,12 +118,14 @@ public struct AppFeature {
         case newBotSheetDismissed
         case signOutMenuItemTapped
         case connectorsMenuItemTapped
+        case botDetailsSheetDismissed
 
         // Child features
         case chat(ChatFeature.Action)
         case newBot(PresentationAction<NewBotFeature.Action>)
         case login(PresentationAction<LoginFeature.Action>)
         case connectors(PresentationAction<ConnectorsFeature.Action>)
+        case botDetails(PresentationAction<BotDetailsFeature.Action>)
     }
 
     // MARK: - Dependencies
@@ -150,6 +161,9 @@ public struct AppFeature {
         }
         .ifLet(\.$connectors, action: \.connectors) {
             ConnectorsFeature()
+        }
+        .ifLet(\.$botDetails, action: \.botDetails) {
+            BotDetailsFeature()
         }
     }
 
@@ -219,7 +233,7 @@ public struct AppFeature {
         case .botsLoaded(let bots):
             state.bots = IdentifiedArray(uniqueElements: bots)
             state.hasLoadedBots = true
-            return .none
+            return selectMainBotIfNoneSelected(into: &state)
 
         case .botsLoadFailed(let message):
             state.daemonStatus = .error(message)
@@ -238,6 +252,10 @@ public struct AppFeature {
         case .botSelected(let botID):
             guard state.selectedBotID != botID else { return .none }
             state.selectedBotID = botID
+            // The details sheet belongs to the bot it opened for: a switch (a sidebar
+            // row, or a tapped notification) closes it rather than leaving another
+            // bot's routines on screen and able to pre-fill this bot's composer.
+            state.botDetails = nil
             if let id = botID, let bot = state.bots[id: id] {
                 state.chat = ChatFeature.State(botID: id, botName: bot.name)
                 // Clear unread if app is active
@@ -276,6 +294,11 @@ public struct AppFeature {
             state.connectors = ConnectorsFeature.State()
             return .none
 
+        case .botDetailsSheetDismissed:
+            // The sheet may have taken keyboard focus; hand it back to the open chat.
+            guard state.chat != nil else { return .none }
+            return .send(.chat(.composerFocusRequested))
+
         // MARK: Daemon events
 
         case .daemonEvent(let event):
@@ -287,10 +310,48 @@ public struct AppFeature {
 
         // MARK: Child: chat delegate
 
+        case .chat(.historyLoaded(_, let messages)):
+            // A loaded chat already shows the bot-to-bot items its history carries, so a
+            // catch-up that sends them again is not a new arrival. Handled here, before the
+            // chat feature, which then does the loading itself; the ids belong to the bot
+            // that answered, so a late response for a chat no longer on screen still counts.
+            recordBotRequestIDs(messages, into: &state)
+            return .none
+
         case .chat(.delegate(.authRequired)):
             state.isSignedIn = false
             state.login = LoginFeature.State()
             return .none
+
+        case .chat(.delegate(.botChatRequested(let botID))):
+            // A "Messaged <bot>" row opens the recipient's chat, exactly as a sidebar row or
+            // a tapped notification does. A row naming a bot that has since been deleted is
+            // inert: selecting it would leave the detail pane with no chat behind it.
+            guard state.bots[id: botID] != nil else { return .none }
+            return .send(.botSelected(botID))
+
+        case .chat(.delegate(.botDetailsRequested)):
+            guard let chat = state.chat else { return .none }
+            state.botDetails = BotDetailsFeature.State(
+                botID: chat.botID,
+                botName: chat.botName,
+                draftText: chat.composerText
+            )
+            return .none
+
+        // MARK: Child: bot details delegate
+
+        case .botDetails(.presented(.delegate(.prefillComposer(let text)))):
+            // The sheet already asked before replacing a draft, and nothing is sent.
+            // Only the bot whose details were open may fill that bot's composer: a
+            // switch that raced the sheet must not leave its prompt behind.
+            guard let details = state.botDetails, details.botID == state.chat?.botID else {
+                state.botDetails = nil
+                return .none
+            }
+            state.botDetails = nil
+            state.chat?.composerText = text
+            return .send(.chat(.composerFocusRequested))
 
         // MARK: Child: newBot delegate
 
@@ -317,7 +378,7 @@ public struct AppFeature {
             }
             return .none
 
-        case .chat, .newBot, .login, .connectors:
+        case .chat, .newBot, .login, .connectors, .botDetails:
             return .none
         }
     }
@@ -331,15 +392,15 @@ public struct AppFeature {
             state.bots[id: bot.id] = bot
             return .none
 
-        case .messageStarted(let botID, let messageID):
+        case .messageStarted(let botID, let messageID, _):
             guard state.chat?.botID == botID else { return .none }
             return .send(.chat(.messageStarted(messageID: messageID)))
 
-        case .messageDelta(let botID, let messageID, let text):
+        case .messageDelta(let botID, let messageID, let text, _):
             guard state.chat?.botID == botID else { return .none }
             return .send(.chat(.messageDeltaReceived(messageID: messageID, text: text)))
 
-        case .messageCompleted(let botID, let messageID, let message):
+        case .messageCompleted(let botID, let messageID, let message, let origin):
             var effects: [Effect<Action>] = []
 
             // Route to chat if selected
@@ -347,14 +408,21 @@ public struct AppFeature {
                 effects.append(.send(.chat(.messageCompleted(messageID: messageID, message: message))))
             }
 
-            // Unread count: increment when bot is not selected OR app is inactive
+            // Unread count: increment when bot is not selected OR app is inactive. This is
+            // done for every origin, including a delivery from another bot: something
+            // arrived in that chat, so its sidebar row shows the dot.
             let isSelected = state.selectedBotID == botID
             if !isSelected || !state.isAppActive {
                 state.unreadCounts[botID, default: 0] += 1
             }
 
-            // Notification: post when not selected or app is inactive
-            if !isSelected || !state.isAppActive {
+            // Notification: post when not selected or app is inactive — except for a run
+            // another bot started by delivering a message here. Nobody asked this chat, and
+            // that bot's own chat is where the exchange is followed. The message still
+            // reaches the transcript and bumps the unread count above. Every other origin
+            // (person, routine, ci, intro, botReply, or an absent one on a daemon that
+            // cannot tell) notifies exactly as before.
+            if (!isSelected || !state.isAppActive), origin != .botRequest {
                 let botName = state.bots[id: botID]?.name ?? "Bot"
                 let body = String(message.text.prefix(120))
                 let notifID = message.id
@@ -364,6 +432,20 @@ public struct AppFeature {
             }
 
             return effects.isEmpty ? .none : .merge(effects)
+
+        case .botMessages(let botID, let messages, let resync):
+            // A bot-to-bot request marks its chat unread as soon as it arrives, with no
+            // notification: it is the recipient's question, and a bot that answers only
+            // NO_REPLY emits no `message.completed` to report it. A chat being watched is
+            // not unread, and a catch-up re-sends items that are already history, so only
+            // an item this app has never seen counts.
+            let arrived = recordBotRequestIDs(messages, into: &state)
+            let isWatched = state.selectedBotID == botID && state.isAppActive
+            if !resync, !isWatched, !arrived.isEmpty {
+                state.unreadCounts[botID, default: 0] += arrived.count
+            }
+            guard state.chat?.botID == botID else { return .none }
+            return .send(.chat(.botMessagesReceived(messages: messages)))
 
         case .botActivity(let botID, let activity):
             // Track per-bot activity for sidebar indicator.
@@ -375,10 +457,10 @@ public struct AppFeature {
             guard state.chat?.botID == botID else { return .none }
             return .send(.chat(.activityChanged(activity)))
 
-        case .botError(let botID, let code, let message):
+        case .botError(let botID, let code, let message, let background):
             var effects: [Effect<Action>] = []
             if state.chat?.botID == botID {
-                effects.append(.send(.chat(.botErrorReceived(code: code, message: message))))
+                effects.append(.send(.chat(.botErrorReceived(code: code, message: message, background: background))))
             }
             if code == "auth_required" {
                 state.isSignedIn = false
@@ -429,6 +511,21 @@ public struct AppFeature {
             guard state.connectors != nil else { return .none }
             return .send(.connectors(.presented(.connectorUpdated(connector))))
 
+        case .routinesChanged(let botID, let revision):
+            // Only the bot whose details sheet is open cares; the sheet refetches its own list.
+            guard state.botDetails?.botID == botID else { return .none }
+            return .send(.botDetails(.presented(.routinesChanged(revision: revision))))
+
+        case .memoryChanged(let botID, let revision):
+            // Memory belongs to one bot: another bot's change must not touch this sheet.
+            guard state.botDetails?.botID == botID else { return .none }
+            return .send(.botDetails(.presented(.memoryChanged(revision: revision))))
+
+        case .aboutYouChanged(let revision):
+            // The shared fields belong to every bot, so no bot id is involved.
+            guard state.botDetails != nil else { return .none }
+            return .send(.botDetails(.presented(.aboutYouChanged(revision: revision))))
+
         case .connectionChanged(.restarting(let attempt)):
             state.daemonStatus = .restarting(attempt: attempt)
             return .none
@@ -459,6 +556,10 @@ public struct AppFeature {
             if state.chat != nil {
                 effects.append(.send(.chat(.reconnected)))
             }
+            // Routines and memory may have changed while the daemon was down.
+            if state.botDetails != nil {
+                effects.append(.send(.botDetails(.presented(.reconnected))))
+            }
             return .merge(effects)
 
         case .unknown:
@@ -467,6 +568,35 @@ public struct AppFeature {
     }
 
     // MARK: - Helpers
+
+    /// Record the bot-to-bot requests in a batch of items as accounted for, and answer the
+    /// ones this app had never seen.
+    ///
+    /// An item keeps its `id` for life, so this is what makes unread idempotent: a catch-up
+    /// re-sending a chat's requests, or the same request twice, finds every id known and
+    /// counts nothing. Only a request is tracked — a reply or a status arrives in a chat
+    /// whose own run already reports itself through `message.completed`.
+    @discardableResult
+    private func recordBotRequestIDs(_ messages: [Message], into state: inout State) -> [String] {
+        var arrived: [String] = []
+        for message in messages {
+            guard message.botMessage?.kind == .request else { continue }
+            if state.seenBotRequestIDs.insert(message.id).inserted {
+                arrived.append(message.id)
+            }
+        }
+        return arrived
+    }
+
+    /// Opens the main bot's chat when nothing is selected yet, so launching the app
+    /// lands in `BOSSMAN`. A selection that already exists — a sidebar click, a newly
+    /// created bot, a tapped notification — is never replaced.
+    private func selectMainBotIfNoneSelected(into state: inout State) -> Effect<Action> {
+        guard state.selectedBotID == nil,
+              let mainBot = state.bots.first(where: { $0.isPrimary })
+        else { return .none }
+        return .send(.botSelected(mainBot.id))
+    }
 
     private func launchDaemonEffects() -> Effect<Action> {
         .merge(
@@ -557,6 +687,12 @@ public struct AppFeatureView: View {
         .sheet(item: $store.scope(state: \.connectors, action: \.connectors)) { connectorsStore in
             ConnectorsFeatureView(store: connectorsStore)
         }
+        .sheet(
+            item: $store.scope(state: \.botDetails, action: \.botDetails),
+            onDismiss: { store.send(.botDetailsSheetDismissed) }
+        ) { botDetailsStore in
+            BotDetailsFeatureView(store: botDetailsStore)
+        }
     }
 
     // MARK: - Main NavigationSplitView
@@ -566,7 +702,7 @@ public struct AppFeatureView: View {
             sidebarView
         } detail: {
             if let chatStore = store.scope(state: \.chat, action: \.chat) {
-                ChatFeatureView(store: chatStore)
+                ChatFeatureView(store: chatStore, existingBotIDs: Set(store.bots.ids))
             } else if store.bots.isEmpty {
                 ContentUnavailableView(
                     "No Bots Yet",
@@ -599,7 +735,7 @@ public struct AppFeatureView: View {
     // MARK: - Sidebar
 
     private var sidebarView: some View {
-        List(store.bots.sorted(by: sortByLastActivity)) { bot in
+        List(store.sidebarBots) { bot in
             Button {
                 store.send(.botSelected(bot.id))
             } label: {
@@ -612,10 +748,15 @@ public struct AppFeatureView: View {
             }
             .buttonStyle(.plain)
             .contentShape(.rect)
-            .listRowBackground(store.selectedBotID == bot.id ? Color.accentColor.opacity(0.15) : Color.clear)
+            .listRowBackground(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(store.selectedBotID == bot.id ? Color.accentColor.opacity(0.15) : Color.clear)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+            )
         }
         .listStyle(.sidebar)
-        .navigationSplitViewColumnWidth(min: 240, ideal: 300, max: 420)
+        .navigationSplitViewColumnWidth(min: 280, ideal: 340, max: 460)
         .navigationTitle("Bots")
         .onChange(of: store.isNewBotTipEligible, initial: true) { _, isEligible in
             NewBotTip.isEligible = isEligible
@@ -640,11 +781,18 @@ public struct AppFeatureView: View {
             }
         }
     }
+}
 
-    private func sortByLastActivity(_ a: Bot, _ b: Bot) -> Bool {
-        let aDate = a.lastMessageAt ?? a.createdAt
-        let bDate = b.lastMessageAt ?? b.createdAt
-        return aDate > bDate
+// MARK: - Sidebar order
+
+extension AppFeature.State {
+    /// The sidebar's order: the main bot first whatever its last activity, then the
+    /// rest newest first.
+    var sidebarBots: [Bot] {
+        bots.sorted { a, b in
+            if a.isPrimary != b.isPrimary { return a.isPrimary }
+            return (a.lastMessageAt ?? a.createdAt) > (b.lastMessageAt ?? b.createdAt)
+        }
     }
 }
 
@@ -658,41 +806,63 @@ private struct BotRowView: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
-            BotAvatar(id: bot.id, name: bot.name, size: 28)
+            BotAvatar(id: bot.id, name: bot.name, size: 36)
             VStack(alignment: .leading, spacing: 2) {
-                Text(bot.name)
-                    .font(.headline)
-                    .lineLimit(1)
+                HStack(alignment: .center, spacing: 6) {
+                    if bot.isPrimary {
+                        mainBotStar
+                    }
+                    // The name yields space first: the time keeps its intrinsic width.
+                    Text(bot.name)
+                        .font(.headline)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if isActive {
+                        ProgressView()
+                            .scaleEffect(0.65)
+                            .frame(width: 16, height: 16)
+                    }
+                    if unreadCount > 0 {
+                        unreadDot
+                    }
+                    if let date = bot.lastMessageAt {
+                        Text(date.formatted(.relative(presentation: .named)))
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
                 if let preview = bot.lastMessagePreview {
                     Text(plainPreview(preview))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-                if let date = bot.lastMessageAt {
-                    Text(date.formatted(.relative(presentation: .named)))
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
                 }
             }
-            Spacer()
-            if isActive {
-                ProgressView()
-                    .scaleEffect(0.65)
-                    .frame(width: 16, height: 16)
-            }
-            if unreadCount > 0 {
-                Text("\(unreadCount)")
-                    .font(.caption2.bold())
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(.blue, in: Capsule())
-            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(.rect)
+    }
+
+    /// Small star marking the main bot; the label names it for VoiceOver.
+    private var mainBotStar: some View {
+        Image(systemName: "star.fill")
+            .font(.caption2)
+            .foregroundStyle(.tint)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Main bot")
+    }
+
+    /// Small accent dot; the count stays available to VoiceOver.
+    private var unreadDot: some View {
+        Circle()
+            .fill(Color.accentColor)
+            .frame(width: 8, height: 8)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(unreadCount == 1 ? "1 unread message" : "\(unreadCount) unread messages")
     }
 }
 

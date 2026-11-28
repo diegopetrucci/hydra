@@ -13,7 +13,6 @@ public struct LoginFeature {
     public enum Screen: Equatable, Sendable {
         case chooser
         case oauthInProgress
-        case apiKeyEntry
     }
 
     // MARK: - State
@@ -40,9 +39,6 @@ public struct LoginFeature {
         public var pendingOptions: [AuthPromptOption]?
         public var promptResponse: String = ""
 
-        // API key
-        public var apiKey: String = ""
-
         // Common
         public var isLoading: Bool = false
         public var errorMessage: String?
@@ -58,9 +54,7 @@ public struct LoginFeature {
 
         // User intent
         case signInWithClaudeButtonTapped
-        case useAPIKeyButtonTapped
         case openInBrowserButtonTapped
-        case submitAPIKeyButtonTapped
         case submitPromptButtonTapped
         case cancelButtonTapped
 
@@ -76,8 +70,6 @@ public struct LoginFeature {
         // Effects
         case _loginStarted(loginID: String)
         case _loginStartFailed(String)
-        case _apiKeySaved
-        case _apiKeySaveFailed(String)
         /// Carries the promptID that was responded to; only clears prompt fields
         /// if the current pendingPromptID still matches (no racing new prompt).
         case _promptSent(promptID: String)
@@ -183,45 +175,6 @@ public struct LoginFeature {
                 return .none
 
             case ._promptSendFailed(let message):
-                state.isLoading = false
-                state.errorMessage = message
-                return .none
-
-            // MARK: API Key
-
-            case .useAPIKeyButtonTapped:
-                state.screen = .apiKeyEntry
-                state.errorMessage = nil
-                return .none
-
-            case .submitAPIKeyButtonTapped:
-                let key = state.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !key.isEmpty else {
-                    state.errorMessage = "API key is required."
-                    return .none
-                }
-                state.isLoading = true
-                state.errorMessage = nil
-                let client = daemonClient
-                return .run { send in
-                    do {
-                        _ = try await client.authSetAPIKey("anthropic", key)
-                        await send(._apiKeySaved)
-                    } catch {
-                        await send(._apiKeySaveFailed(error.localizedDescription))
-                    }
-                }
-
-            case ._apiKeySaved:
-                state.isLoading = false
-                state.isCompleted = true
-                let dismiss = dismiss
-                return .run { send in
-                    await send(.delegate(.authenticated))
-                    await dismiss()
-                }
-
-            case ._apiKeySaveFailed(let message):
                 state.isLoading = false
                 state.errorMessage = message
                 return .none
@@ -333,8 +286,6 @@ public struct LoginFeatureView: View {
                     chooserView
                 case .oauthInProgress:
                     oauthView
-                case .apiKeyEntry:
-                    apiKeyView
                 }
             }
             .navigationTitle("Sign In")
@@ -363,12 +314,6 @@ public struct LoginFeatureView: View {
                     store.send(.signInWithClaudeButtonTapped)
                 }
                 .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-
-                Button("Use API Key") {
-                    store.send(.useAPIKeyButtonTapped)
-                }
-                .buttonStyle(.bordered)
                 .controlSize(.large)
             }
 
@@ -455,34 +400,6 @@ public struct LoginFeatureView: View {
                         .lineLimit(1)
                         .textSelection(.enabled)
                 }
-            }
-
-            if let error = store.errorMessage {
-                Text(error)
-                    .foregroundStyle(.red)
-                    .font(.caption)
-            }
-        }
-        .padding(32)
-    }
-
-    // MARK: API key
-
-    private var apiKeyView: some View {
-        VStack(spacing: 16) {
-            Text("Paste your Anthropic API key below.")
-                .font(.subheadline)
-                .multilineTextAlignment(.center)
-
-            SecureField("sk-ant-…", text: $store.apiKey)
-                .textFieldStyle(.roundedBorder)
-
-            if store.isLoading {
-                ProgressView()
-            } else {
-                Button("Save API Key") { store.send(.submitAPIKeyButtonTapped) }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(store.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
 
             if let error = store.errorMessage {

@@ -9,6 +9,14 @@
  * bots can tell the user to connect a missing one. Everything follows
  * ConnectorManager.onChange on the shared registry, so sign-out, needs_sign_in
  * and tools/list_changed take effect at once.
+ *
+ * Consent: a bot may use connectors once its own chat has a message from the
+ * person, so the intro turn of a bot nobody has written to cannot.  A message
+ * another bot delivered is the one other turn that may: it is a request the
+ * person started, relayed by that bot, and the exchange ledger
+ * is what proves it (`isBotMessageDeliveryTurn`, bot-messages.ts).  That
+ * exemption covers connectors alone — the delivery turn stays background for
+ * memory, routines, create_bot and message_bot.
  */
 
 import { createHash } from "node:crypto";
@@ -26,6 +34,7 @@ import type { Tool } from "@earendil-works/pi-mcp";
 import type { Context } from "@earendil-works/chord";
 import { CONNECTORS, ConnectorError } from "./connectors.js";
 import type { ConnectorManager } from "./connectors.js";
+import { isBotMessageDeliveryTurn } from "./bot-messages.js";
 import { describeError } from "./describe-error.js";
 import { conversationHasHumanInput } from "./user-input.js";
 
@@ -112,13 +121,18 @@ function buildConnectorExtension(
         outputLimits: { maxBytes: 50 * 1024, maxLines: 2000, retain: "head" },
         execute: async (args, api, context: Context): Promise<ToolExecutionResult> => {
           // Fail closed: the intro turn (no human message yet) must not touch connectors.
-          let human = false;
+          let allowed = false;
           try {
-            human = await conversationHasHumanInput(api, context);
+            allowed = await conversationHasHumanInput(api, context);
           } catch {
-            human = false;
+            allowed = false;
           }
-          if (!human) return errorResult(CONNECTOR_NOT_REQUESTED_TEXT);
+          // A message another bot delivered is enough even with no human message
+          // here: it is a request the person started, verified against the
+          // exchange ledger rather than by reading the marker.  This never makes
+          // the turn human for any other guard.
+          if (!allowed) allowed = await isBotMessageDeliveryTurn(api, context);
+          if (!allowed) return errorResult(CONNECTOR_NOT_REQUESTED_TEXT);
           try {
             const result = await manager.callTool(
               connectorId,

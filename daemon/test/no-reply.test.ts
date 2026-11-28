@@ -1,7 +1,7 @@
 /**
  * no-reply.test.ts
  *
- * Acceptance tests for the NO_REPLY silent-reply sentinel (ticket nb-au6u).
+ * Acceptance tests for the NO_REPLY silent-reply sentinel.
  *
  * All tests use the pi-ai faux provider (no network) and MemoryStorage.
  *
@@ -23,10 +23,10 @@ import { Harness, MemoryStorage, createRegistry } from "@earendil-works/pi-durab
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import type { FauxProviderHandle, FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import type { TranscriptContext } from "@earendil-works/pi-ai";
-import { createTestModels } from "../src/models.js";
+import { SLOW_FAUX_TOKENS_PER_SECOND, TEST_BOT_MODEL, createTestModels } from "../src/models.js";
 import { DaemonCore } from "../src/daemon-core.js";
 import { NO_REPLY } from "../src/system-prompt.js";
-import type { ProtocolEvent } from "../src/protocol.js";
+import type { MessageDeltaEvent, ProtocolEvent } from "../src/protocol.js";
 
 const ctx = BACKGROUND_CONTEXT;
 
@@ -51,13 +51,15 @@ type MsgResult = { id: string; role: string; text: string; createdAt: string };
  * Build a DaemonCore with intro disabled and the faux provider.
  * Returns the harness so callers can close it in teardown.
  */
-async function makeCore(): Promise<{
+async function makeCore(options: { tokensPerSecond?: number } = {}): Promise<{
   core: DaemonCore;
   harness: Harness;
   events: ProtocolEvent[];
   faux: FauxProviderHandle;
 }> {
-  const { models, faux } = await createTestModels();
+  const { models, faux } = await createTestModels(undefined, {
+    tokensPerSecond: options.tokensPerSecond,
+  });
   const harness = await Harness.open(
     new MemoryStorage(),
     {
@@ -78,6 +80,11 @@ async function makeCore(): Promise<{
     [],
     undefined,
     false, // enableIntro: false
+    undefined,
+    undefined,
+    TEST_BOT_MODEL,
+    undefined, // memory
+    false, // createPrimaryBot
   );
   await core.start();
   return { core, harness, events, faux };
@@ -174,7 +181,10 @@ describe("NO_REPLY sentinel", () => {
   });
 
   it("(b) normal reply still streams several deltas (existing streaming behaviour)", async () => {
-    const { core, harness, events, faux } = await makeCore();
+    // Slow faux rate: the response must stay in flight long enough for a delta.
+    const { core, harness, events, faux } = await makeCore({
+      tokensPerSecond: SLOW_FAUX_TOKENS_PER_SECOND,
+    });
     currentCore = core;
     currentHarness = harness;
 
@@ -209,10 +219,33 @@ describe("NO_REPLY sentinel", () => {
     expect(deltas.length).toBeGreaterThan(0);
 
     // message.completed carries the full text.
-    const completed = eventsOfType(events, "message.completed", botId)[0] as {
+    const completedEvent = eventsOfType(events, "message.completed", botId)[0]!;
+    const completed = completedEvent as {
       message: { text: string };
+      messageId: string;
     };
     expect(completed.message.text).toContain("Hello, this is a normal reply!");
+
+    // Real streaming, not just the end-of-message synthesis: at least one delta
+    // must arrive BEFORE message.completed, on the same messageId, carrying a
+    // strict prefix of the final text.
+    const completedIndex = events.indexOf(completedEvent);
+    expect(completedIndex).toBeGreaterThan(0);
+    const finalText = completed.message.text;
+    const partial = events
+      .slice(0, completedIndex)
+      .filter(
+        (e): e is MessageDeltaEvent =>
+          e.event === "message.delta" && "botId" in e && e.botId === botId,
+      )
+      .find(
+        (e) =>
+          e.messageId === completed.messageId &&
+          e.text.length > 0 &&
+          e.text.length < finalText.length &&
+          finalText.startsWith(e.text),
+      );
+    expect(partial, "expected a partial message.delta before message.completed").toBeDefined();
 
     // message.started and message.completed share the same messageId.
     const startedId = (started[0] as { messageId: string }).messageId;

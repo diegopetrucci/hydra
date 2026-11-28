@@ -19,7 +19,7 @@ import { FileConnectorStore } from "../src/connector-store.js";
 import { ConnectorError, ConnectorManager } from "../src/connectors.js";
 import type { ConnectorDef, ConnectorDeps } from "../src/connectors.js";
 import { DaemonCore } from "../src/daemon-core.js";
-import { createTestModels } from "../src/models.js";
+import { TEST_BOT_MODEL, createTestModels } from "../src/models.js";
 import { createShutdown } from "../src/shutdown.js";
 import type { ProtocolEvent } from "../src/protocol.js";
 
@@ -343,6 +343,7 @@ describe("connectors", () => {
       { id: "notion", name: "Notion", status: "signed_out" },
       { id: "swarmia", name: "Swarmia", status: "signed_out" },
       { id: "amplitude", name: "Amplitude", status: "signed_out" },
+      { id: "granola", name: "Granola", status: "signed_out" },
     ]);
   });
 
@@ -745,6 +746,8 @@ describe("connectors", () => {
         undefined,
         false,
         h.manager,
+        undefined,
+        TEST_BOT_MODEL,
       );
       await core.start();
       return core;
@@ -765,6 +768,7 @@ describe("connectors", () => {
           { id: "notion", name: "Notion", status: "signed_out" },
           { id: "swarmia", name: "Swarmia", status: "signed_out" },
           { id: "amplitude", name: "Amplitude", status: "signed_out" },
+          { id: "granola", name: "Granola", status: "signed_out" },
         ],
       });
 

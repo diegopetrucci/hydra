@@ -49,6 +49,12 @@ private let botAvatarPalette: [Color] = botAvatarPaletteRGB.map {
     Color(red: $0.red, green: $0.green, blue: $0.blue)
 }
 
+/// The palette colour for a bot id, as used by `BotAvatar`.
+/// Shared so a chat bubble can carry the same colour as the bot's avatar.
+func botAvatarColor(for id: String) -> Color {
+    botAvatarPalette[botAvatarColorIndex(for: id)]
+}
+
 /// A filled circle with the bot's initial, coloured deterministically by bot id.
 struct BotAvatar: View {
     let id: String
@@ -60,7 +66,7 @@ struct BotAvatar: View {
             .font(.system(size: size * 0.5, weight: .semibold))
             .foregroundStyle(.white)
             .frame(width: size, height: size)
-            .background(botAvatarPalette[botAvatarColorIndex(for: id)], in: Circle())
+            .background(botAvatarColor(for: id), in: Circle())
             .accessibilityHidden(true)
     }
 }

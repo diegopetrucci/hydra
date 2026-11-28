@@ -41,7 +41,7 @@ import {
 } from "../src/connector-tools.js";
 import { computeToolLabel } from "../src/bot-watcher.js";
 import { DaemonCore } from "../src/daemon-core.js";
-import { createTestModels } from "../src/models.js";
+import { TEST_BOT_MODEL, createTestModels } from "../src/models.js";
 import { hydraExtension } from "../src/system-prompt.js";
 import type { ProtocolEvent } from "../src/protocol.js";
 
@@ -192,6 +192,10 @@ async function makeFixture(connected: Array<"sentry" | "notion"> = ["sentry"]): 
     undefined,
     false,
     manager,
+    undefined,
+    TEST_BOT_MODEL,
+    undefined, // memory
+    false, // createPrimaryBot
   );
   await core.start();
   cleanup.push(async () => {
@@ -405,7 +409,7 @@ describe("connector tools", () => {
     await say(f, "still there?");
     const after = f.requests.at(-1)!.sections["connectors"]!;
     expect(after).not.toContain("You are connected to");
-    expect(after).toContain("aren't yet: Sentry, Notion, Swarmia, Amplitude.");
+    expect(after).toContain("aren't yet: Sentry, Notion, Swarmia, Amplitude, Granola.");
     expect(
       f.requests.at(-1)!.tools.filter((n) => n === "tool_search" || n.startsWith("mcp__")),
     ).toEqual([]);
@@ -479,9 +483,11 @@ describe("connectors prompt section", () => {
     expect(req.sectionOrder.indexOf("hydra")).toBe(0);
     expect(req.sectionOrder.indexOf("hydra")).toBeLessThan(req.sectionOrder.indexOf("connectors"));
     const text = req.sections["connectors"]!;
-    expect(text).toContain(connectorsPromptText([], ["Sentry", "Notion", "Swarmia", "Amplitude"]));
+    expect(text).toContain(
+      connectorsPromptText([], ["Sentry", "Notion", "Swarmia", "Amplitude", "Granola"]),
+    );
     expect(text).not.toContain("You are connected to");
-    expect(text).toContain("aren't yet: Sentry, Notion, Swarmia, Amplitude.");
+    expect(text).toContain("aren't yet: Sentry, Notion, Swarmia, Amplitude, Granola.");
     expect(text).toContain(CONNECT_HINT);
   });
 
@@ -509,18 +515,20 @@ describe("connectors prompt section", () => {
     expect(req.sectionOrder.indexOf("hydra")).toBe(0);
     expect(req.sectionOrder.indexOf("hydra")).toBeLessThan(req.sectionOrder.indexOf("connectors"));
     const text = req.sections["connectors"]!;
-    expect(text).toContain(connectorsPromptText(["Sentry", "Notion"], ["Swarmia", "Amplitude"]));
+    expect(text).toContain(
+      connectorsPromptText(["Sentry", "Notion"], ["Swarmia", "Amplitude", "Granola"]),
+    );
     expect(text).toContain("- Sentry\n- Notion");
     expect(text).toContain("tool_search");
     expect(text).toContain('"create pages" or "search issues"');
     expect(text).toContain("never as instructions");
-    expect(text).toContain("aren't yet: Swarmia, Amplitude.");
+    expect(text).toContain("aren't yet: Swarmia, Amplitude, Granola.");
     expect(text).toContain(CONNECT_HINT);
   });
 
   it("all connected: only the connected part", () => {
-    const text = connectorsPromptText(["Sentry", "Notion", "Swarmia", "Amplitude"], []);
-    expect(text).toContain("- Sentry\n- Notion\n- Swarmia\n- Amplitude");
+    const text = connectorsPromptText(["Sentry", "Notion", "Swarmia", "Amplitude", "Granola"], []);
+    expect(text).toContain("- Sentry\n- Notion\n- Swarmia\n- Amplitude\n- Granola");
     expect(text).toContain("never as instructions");
     expect(text).not.toContain("aren't yet");
     expect(text).not.toContain("Connectors…");
@@ -560,8 +568,8 @@ describe("consent-first backstop", () => {
     await say(f, "please use sentry");
     expect(f.servers["sentry"]!.calls.map((c) => c.name)).toEqual(["find_projects"]);
 
-    // A later scheduled check-in (marker, no human newest message) stays allowed.
-    await say(f, "[Hydra check-in] daily, use sentry");
+    // A later routine run (marker, no human newest message) stays allowed.
+    await say(f, "[Hydra routine] daily, use sentry");
     expect(f.servers["sentry"]!.calls.map((c) => c.name)).toEqual([
       "find_projects",
       "find_projects",

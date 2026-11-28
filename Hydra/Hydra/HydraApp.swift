@@ -110,11 +110,11 @@ struct HydraApp: App {
         Window("Hydra", id: "main") {
             if let store {
                 AppFeatureView(store: store)
-                    .frame(minWidth: 600, minHeight: 400)
+                    .frame(minWidth: 800, minHeight: 520)
                     .registerWindowOpener()
             }
         }
-        .defaultSize(width: 1000, height: 650)
+        .defaultSize(width: 1200, height: 800)
     }
 
     // MARK: - Menu bar

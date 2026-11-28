@@ -22,7 +22,7 @@ import type {
   ToolExecutionResult,
 } from "@earendil-works/pi-durable";
 import type { Context } from "@earendil-works/chord";
-import { HYDRA_MARKER_PREFIX } from "./schedules.js";
+import { CI_REQUEST_PREFIX, HYDRA_MARKER_PREFIX } from "./markers.js";
 import { latestUserInputIsHuman, NOT_REQUESTED_TEXT } from "./user-input.js";
 
 // ─── Constants ────────────────────────────────────────────────────────────────
@@ -32,6 +32,13 @@ export const CI_MARKER = "[Hydra CI]";
 if (!CI_MARKER.startsWith(HYDRA_MARKER_PREFIX)) {
   throw new Error("CI_MARKER must start with HYDRA_MARKER_PREFIX");
 }
+
+/**
+ * Request-id namespace of CI wakes; starts with HYDRA_REQUEST_PREFIX, so a wake
+ * is never a person's turn.  Defined in markers.ts with every other daemon
+ * namespace, so the turn-origin classifier and the watcher cannot drift.
+ */
+export { CI_REQUEST_PREFIX };
 
 export const CI_TOOL_NAMES = ["watch_ci", "stop_watching_ci"] as const;
 
@@ -404,7 +411,7 @@ export function createCiWatchExtension(options: CiWatchOptions = {}): {
         let pending: { content: string; requestId: string } | undefined;
         if (content !== undefined) {
           sent += 1;
-          pending = { content, requestId: `hydra-ci-${String(rt.taskId)}-${sent}` };
+          pending = { content, requestId: `${CI_REQUEST_PREFIX}${String(rt.taskId)}-${sent}` };
         }
 
         // Commit the computed state first; delivery happens in 'send', so a replay

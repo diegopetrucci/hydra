@@ -43,11 +43,33 @@ public struct DaemonClient: Sendable {
     public var authLogin: @Sendable (_ providerID: String, _ loginType: String?) async throws -> String
     public var authRespond: @Sendable (_ loginID: String, _ promptID: String, _ value: String) async throws -> Bool
     public var authCancel: @Sendable (_ loginID: String) async throws -> Bool
-    public var authSetAPIKey: @Sendable (_ providerID: String, _ apiKey: String) async throws -> Bool
     public var authLogout: @Sendable (_ providerID: String) async throws -> Bool
     public var connectorsList: @Sendable () async throws -> [Connector]
     public var connectorsSignIn: @Sendable (_ connectorID: String) async throws -> Bool
     public var connectorsSignOut: @Sendable (_ connectorID: String) async throws -> Bool
+
+    // MARK: Routines
+
+    /// One bot's routines, newest run last, each with its recent runs.
+    public var routinesList: @Sendable (_ botID: String) async throws -> [Routine]
+    /// Pauses (`active: false`) or resumes (`active: true`) a routine; returns it as stored.
+    public var routinesSetActive: @Sendable (_ botID: String, _ routineID: String, _ active: Bool) async throws -> Routine
+    /// Runs a routine now. `clientRunID` is the durable idempotency key: retrying the same
+    /// key never starts a second run, so a fresh one is needed for each tap.
+    public var routinesRunNow: @Sendable (_ botID: String, _ routineID: String, _ clientRunID: String) async throws -> RoutineRunNowResult
+    /// Deletes a routine and its run history. Idempotent: an unknown id reports `false`.
+    public var routinesDelete: @Sendable (_ botID: String, _ routineID: String) async throws -> Bool
+
+    // MARK: Memory
+
+    /// One bot's memory entries plus the shared about-you fields, with both revisions.
+    public var memoryList: @Sendable (_ botID: String) async throws -> MemoryListResult
+    /// Forgets one of a bot's memory entries. Idempotent: an entry that is already gone
+    /// reports `not_found`, and nothing else changes.
+    public var memoryForget: @Sendable (_ botID: String, _ entryID: String) async throws -> Bool
+    /// Clears one shared about-you field for every one of the person's bots. Idempotent:
+    /// a field that is already empty reports `false`, so nothing changed.
+    public var aboutYouClear: @Sendable (_ field: AboutYouField) async throws -> Bool
 }
 
 // MARK: - DependencyKey
@@ -79,13 +101,29 @@ extension DaemonClient: DependencyKey {
                 try await controller.authRespond(loginID: loginID, promptID: promptID, value: value)
             },
             authCancel: { loginID in try await controller.authCancel(loginID: loginID) },
-            authSetAPIKey: { providerID, apiKey in
-                try await controller.authSetAPIKey(providerID: providerID, apiKey: apiKey)
-            },
             authLogout: { providerID in try await controller.authLogout(providerID: providerID) },
             connectorsList: { try await controller.connectorsList() },
             connectorsSignIn: { connectorID in try await controller.connectorsSignIn(connectorID: connectorID) },
-            connectorsSignOut: { connectorID in try await controller.connectorsSignOut(connectorID: connectorID) }
+            connectorsSignOut: { connectorID in try await controller.connectorsSignOut(connectorID: connectorID) },
+            routinesList: { botID in try await controller.routinesList(botID: botID) },
+            routinesSetActive: { botID, routineID, active in
+                try await controller.routinesSetActive(botID: botID, routineID: routineID, active: active)
+            },
+            routinesRunNow: { botID, routineID, clientRunID in
+                try await controller.routinesRunNow(
+                    botID: botID,
+                    routineID: routineID,
+                    clientRunID: clientRunID
+                )
+            },
+            routinesDelete: { botID, routineID in
+                try await controller.routinesDelete(botID: botID, routineID: routineID)
+            },
+            memoryList: { botID in try await controller.memoryList(botID: botID) },
+            memoryForget: { botID, entryID in
+                try await controller.memoryForget(botID: botID, entryID: entryID)
+            },
+            aboutYouClear: { field in try await controller.aboutYouClear(field: field) }
         )
     }
 
@@ -107,6 +145,44 @@ extension DaemonClient: DependencyKey {
                     instructions: "Be helpful.",
                     model: "anthropic/claude-sonnet-5-5",
                     createdAt: Date(timeIntervalSince1970: 1_700_000_000)
+                ),
+            ]
+        }
+        client.memoryList = { _ in
+            MemoryListResult(
+                entries: [
+                    MemoryEntry(
+                        id: "2",
+                        kind: .preference,
+                        text: "Use bullet points.",
+                        savedAt: Date(timeIntervalSince1970: 1_700_000_000),
+                        updatedAt: Date(timeIntervalSince1970: 1_700_000_000)
+                    ),
+                ],
+                aboutYou: AboutYou(name: "Diego", workingHours: "09:00-17:00"),
+                revision: 2,
+                aboutYouRevision: 4
+            )
+        }
+        client.routinesList = { _ in
+            [
+                Routine(
+                    id: "r1",
+                    name: "Morning standup",
+                    instruction: "Post the standup reminder with yesterday's merged PRs.",
+                    whenSummary: "weekly on Mon, Tue, Wed, Thu, Fri at 09:15",
+                    active: true,
+                    nextAt: Date(timeIntervalSince1970: 1_700_002_700),
+                    runs: [
+                        RoutineRun(
+                            id: "r-1",
+                            trigger: .scheduled,
+                            status: .replied,
+                            scheduledAt: Date(timeIntervalSince1970: 1_700_000_100),
+                            startedAt: Date(timeIntervalSince1970: 1_700_000_102),
+                            finishedAt: Date(timeIntervalSince1970: 1_700_000_131)
+                        ),
+                    ]
                 ),
             ]
         }

@@ -189,12 +189,6 @@ actor DaemonController {
         return try plainDecoder.decode(AuthCancelResult.self, from: data).cancelled
     }
 
-    func authSetAPIKey(providerID: String, apiKey: String) async throws -> Bool {
-        let params: [String: Any] = ["providerId": providerID, "apiKey": apiKey]
-        let data = try await sendRequest(type: "auth.setApiKey", params: params)
-        return try plainDecoder.decode(AuthSetAPIKeyResult.self, from: data).stored
-    }
-
     func authLogout(providerID: String) async throws -> Bool {
         let data = try await sendRequest(type: "auth.logout", params: ["providerId": providerID])
         return try plainDecoder.decode(AuthLogoutResult.self, from: data).loggedOut
@@ -213,6 +207,49 @@ actor DaemonController {
     func connectorsSignOut(connectorID: String) async throws -> Bool {
         let data = try await sendRequest(type: "connectors.signOut", params: ["connectorId": connectorID])
         return try plainDecoder.decode(ConnectorsSignOutResult.self, from: data).signedOut
+    }
+
+    // MARK: Routines
+
+    func routinesList(botID: String) async throws -> [Routine] {
+        let data = try await sendRequest(type: "routines.list", params: ["botId": botID])
+        return try isoDecoder.decode(RoutinesListResult.self, from: data).routines
+    }
+
+    func routinesSetActive(botID: String, routineID: String, active: Bool) async throws -> Routine {
+        let params: [String: Any] = ["botId": botID, "routineId": routineID, "active": active]
+        let data = try await sendRequest(type: "routines.setActive", params: params)
+        return try isoDecoder.decode(RoutinesSetActiveResult.self, from: data).routine
+    }
+
+    func routinesRunNow(botID: String, routineID: String, clientRunID: String) async throws -> RoutineRunNowResult {
+        let params: [String: Any] = ["botId": botID, "routineId": routineID, "clientRunId": clientRunID]
+        let data = try await sendRequest(type: "routines.runNow", params: params)
+        return try plainDecoder.decode(RoutineRunNowResult.self, from: data)
+    }
+
+    func routinesDelete(botID: String, routineID: String) async throws -> Bool {
+        let params: [String: Any] = ["botId": botID, "routineId": routineID]
+        let data = try await sendRequest(type: "routines.delete", params: params)
+        return try plainDecoder.decode(RoutinesDeleteResult.self, from: data).removed
+    }
+
+    // MARK: Memory
+
+    func memoryList(botID: String) async throws -> MemoryListResult {
+        let data = try await sendRequest(type: "memory.list", params: ["botId": botID])
+        return try isoDecoder.decode(MemoryListResult.self, from: data)
+    }
+
+    func memoryForget(botID: String, entryID: String) async throws -> Bool {
+        let params: [String: Any] = ["botId": botID, "entryId": entryID]
+        let data = try await sendRequest(type: "memory.forget", params: params)
+        return try plainDecoder.decode(MemoryForgetResult.self, from: data).removed
+    }
+
+    func aboutYouClear(field: AboutYouField) async throws -> Bool {
+        let data = try await sendRequest(type: "aboutYou.clear", params: ["field": field.rawValue])
+        return try plainDecoder.decode(AboutYouClearResult.self, from: data).cleared
     }
 
     // MARK: - Private: process spawn
@@ -483,19 +520,26 @@ actor DaemonController {
                 return .botUpdated(p.bot)
             case "message.started":
                 let p = try plainDecoder.decode(MessageStartedPayload.self, from: data)
-                return .messageStarted(botID: p.botID, messageID: p.messageID)
+                return .messageStarted(botID: p.botID, messageID: p.messageID, origin: p.origin)
             case "message.delta":
                 let p = try plainDecoder.decode(MessageDeltaPayload.self, from: data)
-                return .messageDelta(botID: p.botID, messageID: p.messageID, text: p.text)
+                return .messageDelta(botID: p.botID, messageID: p.messageID, text: p.text, origin: p.origin)
             case "message.completed":
                 let p = try isoDecoder.decode(MessageCompletedPayload.self, from: data)
-                return .messageCompleted(botID: p.botID, messageID: p.messageID, message: p.message)
+                return .messageCompleted(
+                    botID: p.botID, messageID: p.messageID, message: p.message, origin: p.origin
+                )
+            case "bot.messages":
+                let p = try isoDecoder.decode(BotMessagesPayload.self, from: data)
+                return .botMessages(botID: p.botID, messages: p.messages, resync: p.resync ?? false)
             case "bot.activity":
                 let p = try plainDecoder.decode(BotActivityPayload.self, from: data)
                 return .botActivity(botID: p.botID, activity: p.activity)
             case "bot.error":
                 let p = try plainDecoder.decode(BotErrorPayload.self, from: data)
-                return .botError(botID: p.botID, code: p.code, message: p.message)
+                return .botError(
+                    botID: p.botID, code: p.code, message: p.message, background: p.background ?? false
+                )
             case "auth.url":
                 let p = try plainDecoder.decode(AuthURLPayload.self, from: data)
                 return .authURL(loginID: p.loginID, url: p.url, instructions: p.instructions)
@@ -521,6 +565,15 @@ actor DaemonController {
             case "connector.updated":
                 let p = try plainDecoder.decode(ConnectorUpdatedPayload.self, from: data)
                 return .connectorUpdated(p.connector)
+            case "routines.changed":
+                let p = try plainDecoder.decode(RoutinesChangedPayload.self, from: data)
+                return .routinesChanged(botID: p.botID, revision: p.revision)
+            case "memory.changed":
+                let p = try plainDecoder.decode(MemoryChangedPayload.self, from: data)
+                return .memoryChanged(botID: p.botID, revision: p.revision)
+            case "aboutYou.changed":
+                let p = try plainDecoder.decode(AboutYouChangedPayload.self, from: data)
+                return .aboutYouChanged(revision: p.revision)
             default:
                 return .unknown(event: name)
             }
@@ -654,11 +707,18 @@ private struct BotsSendResult: Decodable      { let accepted: Bool }
 private struct BotsStopResult: Decodable      { let stopped: Bool }
 private struct AuthRespondResult: Decodable   { let accepted: Bool }
 private struct AuthCancelResult: Decodable    { let cancelled: Bool }
-private struct AuthSetAPIKeyResult: Decodable { let stored: Bool }
 private struct AuthLogoutResult: Decodable    { let loggedOut: Bool }
 
 private struct ConnectorsSignInResult: Decodable  { let accepted: Bool }
 private struct ConnectorsSignOutResult: Decodable { let signedOut: Bool }
+
+/// Internal so the decoding test decodes the same shape the controller uses.
+struct RoutinesListResult: Decodable { let routines: [Routine] }
+private struct RoutinesSetActiveResult: Decodable { let routine: Routine }
+private struct RoutinesDeleteResult: Decodable { let removed: Bool }
+
+private struct MemoryForgetResult: Decodable { let removed: Bool }
+private struct AboutYouClearResult: Decodable { let cleared: Bool }
 
 private struct AuthLoginResult: Decodable {
     let loginID: String
@@ -674,8 +734,10 @@ private struct BotUpdatedPayload: Decodable {
 private struct MessageStartedPayload: Decodable {
     let botID: String
     let messageID: String
+    /// Absent when the daemon cannot tell who started the run.
+    let origin: MessageOrigin?
     enum CodingKeys: String, CodingKey {
-        case botID = "botId"; case messageID = "messageId"
+        case botID = "botId"; case messageID = "messageId"; case origin
     }
 }
 
@@ -683,8 +745,9 @@ private struct MessageDeltaPayload: Decodable {
     let botID: String
     let messageID: String
     let text: String
+    let origin: MessageOrigin?
     enum CodingKeys: String, CodingKey {
-        case botID = "botId"; case messageID = "messageId"; case text
+        case botID = "botId"; case messageID = "messageId"; case text; case origin
     }
 }
 
@@ -692,9 +755,18 @@ private struct MessageCompletedPayload: Decodable {
     let botID: String
     let messageID: String
     let message: Message
+    let origin: MessageOrigin?
     enum CodingKeys: String, CodingKey {
-        case botID = "botId"; case messageID = "messageId"; case message
+        case botID = "botId"; case messageID = "messageId"; case message; case origin
     }
+}
+
+private struct BotMessagesPayload: Decodable {
+    let botID: String
+    let messages: [Message]
+    /// Present and `true` when every item of the chat is being sent again, not one arriving.
+    let resync: Bool?
+    enum CodingKeys: String, CodingKey { case botID = "botId"; case messages; case resync }
 }
 
 private struct BotActivityPayload: Decodable {
@@ -720,7 +792,9 @@ private struct BotActivityPayload: Decodable {
 
 private struct BotErrorPayload: Decodable {
     let botID: String; let code: String; let message: String
-    enum CodingKeys: String, CodingKey { case botID = "botId"; case code; case message }
+    /// Present and `true` only for a failure no person started; absent otherwise.
+    let background: Bool?
+    enum CodingKeys: String, CodingKey { case botID = "botId"; case code; case message; case background }
 }
 
 private struct AuthURLPayload: Decodable {
@@ -760,4 +834,18 @@ private struct ConnectorSignInURLPayload: Decodable {
 
 private struct ConnectorUpdatedPayload: Decodable {
     let connector: Connector
+}
+
+private struct RoutinesChangedPayload: Decodable {
+    let botID: String; let revision: Int
+    enum CodingKeys: String, CodingKey { case botID = "botId"; case revision }
+}
+
+private struct MemoryChangedPayload: Decodable {
+    let botID: String; let revision: Int
+    enum CodingKeys: String, CodingKey { case botID = "botId"; case revision }
+}
+
+private struct AboutYouChangedPayload: Decodable {
+    let revision: Int
 }
