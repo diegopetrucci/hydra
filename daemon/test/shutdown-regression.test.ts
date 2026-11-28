@@ -1,5 +1,5 @@
 /**
- * shutdown-regression.test.ts  (nb-r5wv)
+ * shutdown-regression.test.ts
  *
  * Regression test: daemon exits on its own after stdin is closed while an
  * Anthropic OAuth browser login is in progress.
@@ -84,7 +84,7 @@ function parseJsonLines(buf: string): unknown[] {
     });
 }
 
-describe("nb-r5wv regression: daemon exits after OAuth browser login is in progress when stdin closes", () => {
+describe("regression: daemon exits after OAuth browser login is in progress when stdin closes", () => {
   it("process exits within 3 s and port 53692 is released", async () => {
     // ── pre-condition: dist must exist ───────────────────────────────────────
     if (!existsSync(DAEMON_MJS)) {

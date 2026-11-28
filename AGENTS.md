@@ -111,11 +111,12 @@ cd HydraPackage && swift test
 
 ## Manual checks
 
-- Sign in with Claude (OAuth) and with an API key.
+- Sign in with Claude (OAuth); the sign-in sheet offers no API key option.
 - **OAuth select prompt**: The first OAuth step presents a "Browser login / Copy code login" selection. Tap one of the options; the browser URL should appear next.
 - Ask a bot something that needs a web search.
 - A notification arrives in Notification Center while the app is in the background (send a message to a bot, switch to another app, wait for the reply).
 - **Chat open position and focus**: Open an existing long chat; the newest message is visible without scrolling and the message field is focused (typing goes straight in).
+- **Status row**: Send a message in a long chat; your message and the bot status row (avatar, then the status text) show at the bottom straight away, fully visible, and the reply appears above the row without the view jumping. Watch the message, row and reply animate in smoothly, then repeat with Reduce Motion on (fades only).
 - **New bot focus**: Create a new bot; after the sheet closes the message field is focused.
 - **Notification window raise**: Tap that notification banner; the main window opens or comes to the front and the correct bot is selected.
 - Closing the main window keeps the menu bar item visible; "Open Hydra" in the menu bar reopens the window.
@@ -124,13 +125,45 @@ cd HydraPackage && swift test
 - **Window close / notification continuity**: Send a bot a message that needs a long reply (e.g. a web search), then close the main window before the reply finishes. The notification must still arrive. Reopen the window from the menu bar item or Dock icon. The reply should be visible and chat should still work.
 - **Bot intro (signed in)**: Create a new bot while signed in. Without sending any message, the bot should introduce itself automatically in the chat view within a few seconds.
 - **Bot intro (signed out)**: Create a new bot while signed out. The bot is created successfully but no intro message appears and no error is shown.
-- **Scheduled check-in**: Ask a bot "say hi every minute". The bot should schedule it and a greeting should arrive about a minute later, with a notification if the bot isn't the selected chat.
-- **Cancel schedule**: Tell the same bot "stop saying hi". The bot should cancel the schedule and no further greetings should arrive.
+- **BOSSMAN first run**: On a fresh data directory while signed out, BOSSMAN is listed with no intro. After signing in, it introduces itself and offers the daily check-in.
+- **Main bot pinned**: BOSSMAN sits at the top of the sidebar with a small star whatever its last activity, and its chat is the one open at launch.
+- **BOSSMAN creates bots**: Ask BOSSMAN for a bot. It proposes one first, creates it only after you confirm, and the new bot introduces itself in its own chat.
+- **Another bot sends you to BOSSMAN**: Ask any other bot for a new bot. It points you to BOSSMAN instead of creating one.
+- **BOSSMAN describes another bot**: Give a bot a routine, then ask BOSSMAN how that bot works. It gives the bot's instructions in full and each routine's full instruction, and says it can't see the bot's chat or memory.
+- **Any bot describes another bot**: Give a bot a routine, then ask a different bot how it works. Every bot gives the same full instructions and routine text BOSSMAN does, and only BOSSMAN is offered create_bot.
+- **Bots ask each other**: Ask a bot "ask Release Bot what changed in the deploy". It sends the message straight away, without asking you to confirm, and the other bot answers in its own chat; the answer arrives back in the asking bot's chat.
+- **From items in both chats**: After an exchange, the asked bot's chat shows the question as a "From \<asking bot>" row, and the asking bot's chat shows the answer as a "From \<asked bot>" row. Both are outlined, distinct from your own bubbles and from the bot's own replies, and neither shows the internal `[Hydra …]` line.
+- **Messaged row**: Ask a bot to ask another ("ask Release Bot what changed in the deploy"). A centred, muted "Messaged \<avatar> \<name>" line appears where the asking bot sent it — after the text it wrote before sending and before what it says next, including while the reply is still streaming — and it is still there, in the same place, after relaunch. Clicking it opens that bot's chat; a row naming a bot you have deleted does nothing.
+- **No banner for the asked bot**: With the app in the background and the asking bot's chat open, the asked bot's answer arrives in its own chat with no notification banner for it, but its sidebar row shows the unread dot. The exchange's answer arriving in the asking bot's chat still notifies as before.
+- **Quiet recipient still shows the dot**: Ask a bot something the other bot answers with `NO_REPLY` (nothing it can pass on). The asked bot's row shows the unread dot as soon as the question arrives, even though it never says anything, and no banner appears. Reopening the app sends the chat's bot messages again: the row keeps a single unread count, it does not grow.
+- **A routine turn can't send**: Ask for a routine that "asks Release Bot what changed". The routine run never sends a message to the other bot — if it tries, the daemon refuses it — and it says it can't and that you can ask yourself.
+- **Quiet and expired status lines**: Have a bot ask one that answers `NO_REPLY`, and one whose question the asked bot never got to in time. Each shows as a quiet single-line status row in the asking bot's chat ("… had nothing to add.", "… didn't get to that message in time.") with no bubble.
+- **A never-chatted bot uses Notion**: Ask BOSSMAN to ask a bot you have never chatted with for something from your Notion. That bot answers from Notion, its own chat shows BOSSMAN's question as a "From BOSSMAN" row, and BOSSMAN relays the answer back.
+- **Check-in routine**: Confirm the check-in BOSSMAN offers. It appears as a routine in its details sheet with a next run time.
+- **From now on**: Say "from now on, …" to BOSSMAN. The rule shows up in its memory in the details sheet.
+- **One BOSSMAN**: Quit and relaunch the app. Exactly one BOSSMAN is listed.
+- **Bot details sheet**: Click the bot name in the chat header. The details sheet opens as one grouped form with a **Routines** section (Add Routine… in its header, and "Ask in chat to set up a routine" when there are none) then a **Memory** section, and says routines only run while the Mac is awake and Hydra is running. The toolbar has only Done.
+- **Create routine**: Ask a bot "check the deploy every 5 minutes". The bot asks you to confirm first; after confirming, the routine is listed with "every 5 minutes" and a next run time, and the check-in arrives within about five minutes (with a notification if it isn't the selected chat).
+- **Run Now**: Tap a routine in the details sheet and tap Run Now. A new run shows as Waiting for the chat and then Replied (or Nothing to report).
+- **Pause and resume**: Use the routine's pause switch in the list and Pause/Resume in its detail screen. Paused shows Paused with no next run; resuming plans the next run from now.
+- **Routine pre-fill**: Tap Add Routine… in the Routines header, and Edit on a routine. The sheet closes, the composer is focused with `Set up a routine to ` / `Edit your routine "<name>": `, and nothing is sent. With text already in the composer, the sheet asks before replacing it and keeps the draft if you cancel.
+- **Delete routine**: Tap Delete in a routine's detail screen and confirm; the routine and its run history disappear. Cancel once and confirm nothing changed.
+- **Routine persistence**: Create a routine, then quit and relaunch the app. The routine is still listed and still fires when it is due.
+- **Missed routine**: Put the Mac to sleep across a routine's due time, then wake it. The run is recorded as Missed with a reason ("the Mac was asleep") and no backlog of runs is replayed.
+- **Busy chat**: Send a message that needs a long reply just before a routine is due. The run waits for the chat and then runs once; it does not run twice.
+- **Routine failing source**: With Swarmia signed out, ask for a routine that needs it. Each run says briefly that it isn't connected instead of staying silent.
 - **CI watch**: Ask a CI bot to watch your PRs; a summary of currently failing PRs arrives, and a new failure triggers a warning.
+- **Memory saved from chat**: Ask a bot "remember that I like short answers". It says in one line what it saved, and the details sheet lists it under Memory with "Preference · Saved <date>".
+- **What do you remember**: Ask a bot "what do you remember?". It answers from its memory rather than re-reading the chat.
+- **Forget a memory**: In the details sheet, tap Forget on an entry and confirm; it disappears. Tap Forget on another and Cancel; it stays, and the sheet says nothing changed. Asking the bot to forget something in chat removes it from the sheet too.
+- **About you is shared**: Tell one bot your name ("remember that my name is …"). The name shows under "About you · shared by all bots" in that bot's sheet and in another bot's sheet. Clear it in the second sheet and it goes from the first one too.
+- **A routine can't save memory**: Ask for a routine that reminds you to "remember the standup notes". The routine run says it can't save memory outside a chat started by you, and no new entry appears in the sheet.
+- **Memory persistence**: Add a memory entry, then quit and relaunch the app. The entry is still listed in the details sheet.
+- **Memory limit**: Fill a bot's memory to 50 entries and ask for one more. The bot refuses and says memory is full; the sheet still lists 50 entries.
 - **Connectors**: Open the sidebar ellipsis menu → "Connectors…". For each connector (Sentry, Notion), tap Sign In; the browser opens, finish the sign-in, and the row shows Connected. Cancel a pending sign-in once and confirm the row returns to Not connected. Ask a bot to use the connector (e.g. "list my recent Sentry issues"), then tap Sign Out and confirm the row returns to Not connected.
-- **Swarmia and Amplitude**: Open Connectors…; all four rows (Sentry, Notion, Swarmia, Amplitude) show and the sheet doesn't crash. Sign in to Swarmia and Amplitude, then ask a bot a question that needs each.
+- **Swarmia, Amplitude and Granola**: Open Connectors…; all five rows (Sentry, Notion, Swarmia, Amplitude, Granola) show and the sheet doesn't crash. Sign in to Swarmia, Amplitude and Granola, then ask a bot a question that needs each.
 - **Connector not connected**: With Swarmia signed out, ask a bot a Swarmia question; it replies briefly that it isn't connected and points to ⋯ → Connectors….
-- **Schedule persistence**: Ask a bot to check in every minute, then quit and relaunch the app. The schedule should survive and the check-in should still fire after the daemon restarts.
+- **Chat header**: one centred pill with the avatar and the bot name (no repeated name); clicking it opens the bot details sheet.
 - **Sidebar row hit area**: Click anywhere in a sidebar row, including the empty space after the name or time; that bot is selected.
 - **New bot tip**: Sign in with no bots; a tip points at the + button and the detail view says "No Bots Yet" without mentioning the sidebar. Clicking + (or closing the tip) dismisses it for good. To see it again, launch with `-com.apple.TipKit.ResetDatastore 1`.
 

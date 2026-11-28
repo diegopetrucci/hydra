@@ -171,6 +171,42 @@ struct DaemonClientTests {
             #expect(bot.lastMessageAt == nil)
         }
 
+        @Test("decodes the main bot's primary flag, and reads a missing one as false")
+        func decodesBotPrimary() throws {
+            let json = """
+            [
+              {
+                "id": "1",
+                "name": "BOSSMAN",
+                "primary": true,
+                "instructions": "",
+                "model": "anthropic/claude-sonnet-5-5",
+                "createdAt": "2025-01-01T00:00:00.000Z",
+                "lastMessagePreview": "",
+                "lastMessageAt": ""
+              },
+              {
+                "id": "2",
+                "name": "My Bot",
+                "primary": false,
+                "instructions": "Be concise.",
+                "model": "anthropic/claude-sonnet-5-5",
+                "createdAt": "2025-01-01T00:00:00.000Z"
+              },
+              {
+                "id": "3",
+                "name": "Old Daemon Bot",
+                "instructions": "",
+                "model": "anthropic/claude-sonnet-5-5",
+                "createdAt": "2025-01-01T00:00:00.000Z"
+              }
+            ]
+            """.data(using: .utf8)!
+            let bots = try isoDecoder.decode([Bot].self, from: json)
+            #expect(bots.map(\.isPrimary) == [true, false, false])
+            #expect(bots.map(\.name) == ["BOSSMAN", "My Bot", "Old Daemon Bot"])
+        }
+
         @Test("decodes HelloResult")
         func decodesHelloResult() throws {
             let json = """
@@ -296,6 +332,514 @@ struct DaemonClientTests {
                 // expected
             }
         }
+
+        @Test("routine requests while disconnected throw")
+        func routineRequestsWhileDisconnectedThrow() async {
+            let controller = DaemonController()
+            await #expect(throws: DaemonError.self) { _ = try await controller.routinesList(botID: "1") }
+            await #expect(throws: DaemonError.self) {
+                _ = try await controller.routinesSetActive(botID: "1", routineID: "r1", active: false)
+            }
+            await #expect(throws: DaemonError.self) {
+                _ = try await controller.routinesRunNow(botID: "1", routineID: "r1", clientRunID: "c-1")
+            }
+            await #expect(throws: DaemonError.self) {
+                _ = try await controller.routinesDelete(botID: "1", routineID: "r1")
+            }
+        }
+
+        @Test("memory requests while disconnected throw")
+        func memoryRequestsWhileDisconnectedThrow() async {
+            let controller = DaemonController()
+            await #expect(throws: DaemonError.self) { _ = try await controller.memoryList(botID: "1") }
+            await #expect(throws: DaemonError.self) {
+                _ = try await controller.memoryForget(botID: "1", entryID: "2")
+            }
+            await #expect(throws: DaemonError.self) {
+                _ = try await controller.aboutYouClear(field: .workingHours)
+            }
+        }
+    }
+
+    // MARK: - Routine decoding
+
+    @Suite("Routine decoding")
+    struct RoutineDecodingTests {
+
+        private let isoDecoder: JSONDecoder = {
+            let d = JSONDecoder()
+            d.dateDecodingStrategy = .iso8601
+            return d
+        }()
+
+        @Test("decodes a routines.list result with runs, reasons and absent optionals")
+        func decodesList() throws {
+            let json = """
+            {
+              "routines": [
+                {
+                  "id": "r1",
+                  "name": "Morning standup",
+                  "instruction": "Post the standup reminder.",
+                  "whenSummary": "weekly on Mon, Tue, Wed, Thu, Fri at 09:15",
+                  "active": true,
+                  "done": false,
+                  "nextAt": "2026-11-11T09:15:00.000Z",
+                  "runs": [
+                    {
+                      "id": "s-1", "trigger": "scheduled", "status": "replied",
+                      "scheduledAt": "2026-11-10T08:15:00.000Z",
+                      "startedAt": "2026-11-10T08:15:02.140Z",
+                      "finishedAt": "2026-11-10T08:15:31.007Z"
+                    },
+                    {
+                      "id": "m-1", "trigger": "manual", "status": "missed", "reason": "late",
+                      "scheduledAt": "2026-11-10T09:00:00.000Z"
+                    },
+                    {
+                      "id": "s-2", "trigger": "scheduled", "status": "failed", "reason": "model_error",
+                      "scheduledAt": "2026-11-10T09:15:00.000Z",
+                      "startedAt": "2026-11-10T09:15:01.000Z",
+                      "finishedAt": "2026-11-10T09:15:04.000Z"
+                    },
+                    {
+                      "id": "s-3", "trigger": "scheduled", "status": "queued",
+                      "scheduledAt": "2026-11-10T09:30:00.000Z"
+                    }
+                  ]
+                },
+                {
+                  "id": "r2", "name": "One-off", "instruction": "Ping once.",
+                  "whenSummary": "once at 09:15", "active": false, "done": true,
+                  "nextAt": null, "runs": []
+                }
+              ]
+            }
+            """.data(using: .utf8)!
+            let result = try isoDecoder.decode(RoutinesListResult.self, from: json)
+
+            #expect(result.routines.count == 2)
+            let standup = try #require(result.routines.first)
+            #expect(standup.id == "r1")
+            #expect(standup.active)
+            #expect(!standup.done)
+            #expect(standup.whenSummary == "weekly on Mon, Tue, Wed, Thu, Fri at 09:15")
+            // `nextAt` carries milliseconds; a plain ISO 8601 strategy would reject it.
+            #expect(standup.nextAt != nil)
+            #expect(standup.nextAt == ISO8601DateFormatter().date(from: "2026-11-11T09:15:00Z"))
+
+            #expect(standup.runs.map(\.status) == [.replied, .missed, .failed, .queued])
+            #expect(standup.runs.map(\.trigger) == [.scheduled, .manual, .scheduled, .scheduled])
+            #expect(standup.runs[0].reason == nil)
+            #expect(standup.runs[1].reason == "late")
+            #expect(standup.runs[2].reason == "model_error")
+            #expect(standup.runs[1].startedAt == nil, "a missed run was never seen running")
+            #expect(standup.runs[0].startedAt != nil)
+
+            let oneOff = result.routines[1]
+            #expect(oneOff.done)
+            #expect(oneOff.nextAt == nil)
+            #expect(oneOff.runs.isEmpty)
+        }
+
+        @Test("an unknown run status or trigger degrades instead of failing the list")
+        func decodesUnknownCodes() throws {
+            let json = """
+            {
+              "routines": [
+                {
+                  "id": "r1", "name": "Future", "instruction": "…",
+                  "whenSummary": "every 5 minutes", "active": true, "done": false,
+                  "nextAt": null,
+                  "runs": [
+                    {
+                      "id": "s-1", "trigger": "webhook", "status": "no_reply", "reason": "",
+                      "scheduledAt": "2026-11-10T08:15:00.000Z"
+                    }
+                  ]
+                }
+              ]
+            }
+            """.data(using: .utf8)!
+            let result = try isoDecoder.decode(RoutinesListResult.self, from: json)
+            let run = try #require(result.routines.first?.runs.first)
+            #expect(run.status == .unknown("no_reply"))
+            #expect(run.trigger == .scheduled, "a newer trigger code must not fail the whole list")
+            #expect(run.reason == nil, "an empty reason reads as absent")
+        }
+
+        @Test("decodes a routines.runNow result")
+        func decodesRunNowResult() throws {
+            let queued = try JSONDecoder().decode(
+                RoutineRunNowResult.self,
+                from: Data(#"{"runId":"m-1","status":"queued"}"#.utf8)
+            )
+            #expect(queued.runID == "m-1")
+            #expect(queued.status == .queued)
+
+            let future = try JSONDecoder().decode(
+                RoutineRunNowResult.self,
+                from: Data(#"{"runId":"m-2","status":"throttled"}"#.utf8)
+            )
+            #expect(future.status == .unknown("throttled"))
+        }
+
+        @Test("parses bot.error with and without the background marker")
+        func parsesBotError() async {
+            let controller = DaemonController()
+            let background = #"{"type":"event","event":"bot.error","botId":"2","code":"generation_failed","message":"Generation failed.","background":true}"#
+            let marked = await controller.parseEvent("bot.error", data: Data(background.utf8))
+            #expect(
+                marked == .botError(
+                    botID: "2",
+                    code: "generation_failed",
+                    message: "Generation failed.",
+                    background: true
+                )
+            )
+
+            // An older daemon, or a failure a person started: no flag, so Retry stays.
+            let plain = #"{"type":"event","event":"bot.error","botId":"2","code":"generation_failed","message":"Generation failed."}"#
+            let unmarked = await controller.parseEvent("bot.error", data: Data(plain.utf8))
+            #expect(
+                unmarked == .botError(
+                    botID: "2",
+                    code: "generation_failed",
+                    message: "Generation failed.",
+                    background: false
+                )
+            )
+        }
+
+        @Test("parses the routines.changed event")
+        func parsesRoutinesChanged() async {
+            let controller = DaemonController()
+            let line = #"{"type":"event","event":"routines.changed","botId":"2","revision":7}"#
+            let event = await controller.parseEvent("routines.changed", data: Data(line.utf8))
+            #expect(event == .routinesChanged(botID: "2", revision: 7))
+
+            let malformed = await controller.parseEvent("routines.changed", data: Data(#"{"botId":"2"}"#.utf8))
+            #expect(malformed == .unknown(event: "routines.changed"))
+        }
+    }
+
+    // MARK: - Memory decoding
+
+    @Suite("Memory decoding")
+    struct MemoryDecodingTests {
+
+        private let isoDecoder: JSONDecoder = {
+            let d = JSONDecoder()
+            d.dateDecodingStrategy = .iso8601
+            return d
+        }()
+
+        @Test("decodes a memory.list result with kinds, revisions and partial about-you")
+        func decodesList() throws {
+            let json = """
+            {
+              "entries": [
+                {
+                  "id": "2", "kind": "preference", "text": "Use bullet points.",
+                  "savedAt": "2026-11-13T09:00:00.000Z",
+                  "updatedAt": "2026-11-13T09:00:00.000Z"
+                },
+                {
+                  "id": "3", "kind": "rule", "text": "Never deploy on Fridays.",
+                  "savedAt": "2026-11-13T09:04:00.000Z",
+                  "updatedAt": "2026-11-14T10:30:00.000Z"
+                }
+              ],
+              "aboutYou": { "name": "Diego", "workingHours": "09:00-17:00" },
+              "revision": 2,
+              "aboutYouRevision": 4
+            }
+            """.data(using: .utf8)!
+            let result = try isoDecoder.decode(MemoryListResult.self, from: json)
+
+            #expect(result.entries.count == 2)
+            #expect(result.entries.map(\.kind) == [.preference, .rule])
+            #expect(result.entries[0].text == "Use bullet points.")
+            // The daemon writes millisecond ISO 8601; a plain strategy would reject it.
+            #expect(result.entries[1].updatedAt > result.entries[1].savedAt)
+            #expect(result.revision == 2)
+            #expect(result.aboutYouRevision == 4)
+
+            #expect(result.aboutYou.name == "Diego")
+            #expect(result.aboutYou.role == nil, "an unset field is absent, not empty")
+            #expect(result.aboutYou.workingHours == "09:00-17:00")
+            #expect(!result.aboutYou.isEmpty)
+        }
+
+        @Test("an empty memory with no about-you fields decodes")
+        func decodesEmptyList() throws {
+            let json = """
+            { "entries": [], "aboutYou": {}, "revision": 0, "aboutYouRevision": 0 }
+            """.data(using: .utf8)!
+            let result = try isoDecoder.decode(MemoryListResult.self, from: json)
+
+            #expect(result.entries.isEmpty)
+            #expect(result.aboutYou.isEmpty)
+        }
+
+        @Test("a kind from a newer daemon reads as a fact instead of failing the list")
+        func decodesUnknownKind() throws {
+            let json = """
+            {
+              "id": "2", "kind": "opinion", "text": "Prefers mornings.",
+              "savedAt": "2026-11-13T09:00:00.000Z",
+              "updatedAt": "2026-11-13T09:00:00.000Z"
+            }
+            """.data(using: .utf8)!
+            let entry = try isoDecoder.decode(MemoryEntry.self, from: json)
+            #expect(entry.kind == .fact)
+        }
+
+        @Test("parses the memory.changed and aboutYou.changed events")
+        func parsesMemoryEvents() async {
+            let controller = DaemonController()
+
+            let memory = #"{"type":"event","event":"memory.changed","botId":"2","revision":7}"#
+            let changed = await controller.parseEvent("memory.changed", data: Data(memory.utf8))
+            #expect(changed == .memoryChanged(botID: "2", revision: 7))
+
+            let aboutYou = #"{"type":"event","event":"aboutYou.changed","revision":4}"#
+            let shared = await controller.parseEvent("aboutYou.changed", data: Data(aboutYou.utf8))
+            #expect(shared == .aboutYouChanged(revision: 4))
+
+            let malformed = await controller.parseEvent("memory.changed", data: Data(#"{"botId":"2"}"#.utf8))
+            #expect(malformed == .unknown(event: "memory.changed"))
+        }
+    }
+
+    // MARK: - Bot-to-bot decoding
+
+    @Suite("Bot-to-bot decoding")
+    struct BotMessageDecodingTests {
+
+        private let isoDecoder: JSONDecoder = {
+            let d = JSONDecoder()
+            d.dateDecodingStrategy = .iso8601
+            return d
+        }()
+
+        /// The daemon writes millisecond ISO 8601; `iso8601` accepts it on this toolchain.
+        private let at = ISO8601DateFormatter().date(from: "2026-11-13T09:00:00Z")!
+
+        @Test("bots.history returns bot items beside ordinary messages, with the ledger's details")
+        func decodesHistoryItems() throws {
+            let json = """
+            [
+              { "id": "101", "role": "user", "text": "Ask Release Bot.", "createdAt": "2026-11-13T09:00:00.000Z" },
+              {
+                "id": "exchange-4-request", "role": "bot", "text": "What changed in the deploy?",
+                "createdAt": "2026-11-13T09:00:02.000Z",
+                "botMessage": {
+                  "exchangeId": "4", "kind": "request", "botId": "3", "botName": "Release Bot", "entryId": "103"
+                }
+              },
+              {
+                "id": "exchange-4-reply", "role": "bot", "text": "The deploy is green.",
+                "createdAt": "2026-11-13T09:00:05.000Z",
+                "botMessage": {
+                  "exchangeId": "4", "kind": "reply", "botId": "3", "botName": "Release Bot", "entryId": "104"
+                }
+              },
+              {
+                "id": "exchange-5-status", "role": "bot", "text": "Release Bot had nothing to add.",
+                "createdAt": "2026-11-13T09:00:09.000Z",
+                "botMessage": { "exchangeId": "5", "kind": "status", "botId": "3", "botName": "Release Bot" }
+              }
+            ]
+            """.data(using: .utf8)!
+            let items = try isoDecoder.decode([Message].self, from: json)
+
+            #expect(items.map(\.role) == ["user", "bot", "bot", "bot"])
+            // A plain message carries no bot-to-bot details.
+            #expect(items[0].botMessage == nil)
+            #expect(items[1].botMessage == BotMessage(
+                exchangeID: "4",
+                kind: .request,
+                botID: "3",
+                botName: "Release Bot",
+                entryID: "103"
+            ))
+            #expect(items[2].botMessage?.kind == .reply)
+            #expect(items[2].botMessage?.exchangeID == "4")
+            // A status whose input never reached the transcript is placed by its time.
+            #expect(items[3].botMessage?.kind == .status)
+            #expect(items[3].botMessage?.entryID == nil)
+            // What the app renders is the body without the daemon's marker line.
+            #expect(items[1].text == "What changed in the deploy?")
+            #expect(items[1].createdAt == at.addingTimeInterval(2))
+        }
+
+        @Test("a send decodes with the entry whose call made it")
+        func decodesSentKind() throws {
+            let json = """
+            {
+              "id": "exchange-6-sent", "role": "bot", "text": "What changed in the deploy?",
+              "createdAt": "2026-11-13T09:00:02.000Z",
+              "botMessage": {
+                "exchangeId": "6", "kind": "sent", "botId": "9", "botName": "CI Bot", "entryId": "108"
+              }
+            }
+            """.data(using: .utf8)!
+            let item = try isoDecoder.decode(Message.self, from: json)
+
+            #expect(item.botMessage == BotMessage(
+                exchangeID: "6",
+                kind: .sent,
+                botID: "9",
+                botName: "CI Bot",
+                entryID: "108"
+            ))
+            #expect(BotMessageKind.sent.rawValue == "sent")
+        }
+
+        @Test("a botMessage kind from a newer daemon degrades instead of failing the history")
+        func decodesUnknownKind() throws {
+            let json = """
+            {
+              "id": "exchange-6-withdrawal", "role": "bot", "text": "Release Bot withdrew its message.",
+              "createdAt": "2026-11-13T09:00:00.000Z",
+              "botMessage": {
+                "exchangeId": "6", "kind": "withdrawn", "botId": "3", "botName": "Release Bot"
+              }
+            }
+            """.data(using: .utf8)!
+            let item = try isoDecoder.decode(Message.self, from: json)
+
+            #expect(item.botMessage?.kind == .unknown("withdrawn"))
+            #expect(item.text == "Release Bot withdrew its message.")
+        }
+
+        @Test("parses the bot.messages event with the items bots.history returns")
+        func parsesBotMessagesEvent() async {
+            let controller = DaemonController()
+            let json = """
+            {
+              "type": "event", "event": "bot.messages", "botId": "2",
+              "messages": [
+                {
+                  "id": "exchange-4-reply", "role": "bot", "text": "The deploy is green.",
+                  "createdAt": "2026-11-13T09:00:05.000Z",
+                  "botMessage": {
+                    "exchangeId": "4", "kind": "reply", "botId": "3", "botName": "Release Bot", "entryId": "104"
+                  }
+                },
+                {
+                  "id": "exchange-5-status", "role": "bot", "text": "Release Bot was stopped before it answered.",
+                  "createdAt": "2026-11-13T09:00:06.000Z",
+                  "botMessage": { "exchangeId": "5", "kind": "status", "botId": "3", "botName": "Release Bot" }
+                }
+              ]
+            }
+            """.data(using: .utf8)!
+
+            let event = await controller.parseEvent("bot.messages", data: json)
+            #expect(event == .botMessages(botID: "2", messages: [
+                Message(
+                    id: "exchange-4-reply",
+                    role: "bot",
+                    text: "The deploy is green.",
+                    createdAt: at.addingTimeInterval(5),
+                    botMessage: BotMessage(
+                        exchangeID: "4", kind: .reply, botID: "3", botName: "Release Bot", entryID: "104"
+                    )
+                ),
+                Message(
+                    id: "exchange-5-status",
+                    role: "bot",
+                    text: "Release Bot was stopped before it answered.",
+                    createdAt: at.addingTimeInterval(6),
+                    botMessage: BotMessage(exchangeID: "5", kind: .status, botID: "3", botName: "Release Bot")
+                ),
+            ]))
+        }
+
+        @Test("a catch-up says it is a catch-up, so an item arriving is never mistaken for one")
+        func decodesBotMessagesResync() async {
+            let controller = DaemonController()
+            let json = """
+            {
+              "type": "event", "event": "bot.messages", "botId": "2", "resync": true,
+              "messages": [
+                {
+                  "id": "exchange-5-request", "role": "bot", "text": "What changed in the deploy?",
+                  "createdAt": "2026-11-13T09:00:04.000Z",
+                  "botMessage": { "exchangeId": "5", "kind": "request", "botId": "3", "botName": "Release Bot" }
+                }
+              ]
+            }
+            """.data(using: .utf8)!
+
+            let event = await controller.parseEvent("bot.messages", data: json)
+            #expect(event == .botMessages(
+                botID: "2",
+                messages: [
+                    Message(
+                        id: "exchange-5-request",
+                        role: "bot",
+                        text: "What changed in the deploy?",
+                        createdAt: at.addingTimeInterval(4),
+                        botMessage: BotMessage(
+                            exchangeID: "5", kind: .request, botID: "3", botName: "Release Bot"
+                        )
+                    )
+                ],
+                resync: true
+            ))
+        }
+
+        @Test("a malformed bot.messages event degrades to unknown")
+        func malformedBotMessagesEvent() async {
+            let controller = DaemonController()
+            let event = await controller.parseEvent("bot.messages", data: Data(#"{"botId":"2"}"#.utf8))
+            #expect(event == .unknown(event: "bot.messages"))
+        }
+
+        @Test("message events carry who started the run, on every message of it")
+        func decodesOrigin() async {
+            let controller = DaemonController()
+
+            let started = #"{"type":"event","event":"message.started","botId":"2","messageId":"m-1","origin":"routine"}"#
+            let startedEvent = await controller.parseEvent("message.started", data: Data(started.utf8))
+            #expect(startedEvent == .messageStarted(botID: "2", messageID: "m-1", origin: .routine))
+
+            let delta = #"{"type":"event","event":"message.delta","botId":"2","messageId":"m-1","text":"Hel","origin":"botRequest"}"#
+            let deltaEvent = await controller.parseEvent("message.delta", data: Data(delta.utf8))
+            #expect(deltaEvent == .messageDelta(botID: "2", messageID: "m-1", text: "Hel", origin: .botRequest))
+
+            let completed = #"{"type":"event","event":"message.completed","botId":"2","messageId":"m-1","message":{"id":"104","role":"assistant","text":"The deploy is green.","createdAt":"2026-11-13T09:00:05.000Z"},"origin":"botReply"}"#
+            let completedEvent = await controller.parseEvent("message.completed", data: Data(completed.utf8))
+            #expect(completedEvent == .messageCompleted(
+                botID: "2",
+                messageID: "m-1",
+                message: Message(
+                    id: "104",
+                    role: "assistant",
+                    text: "The deploy is green.",
+                    createdAt: at.addingTimeInterval(5)
+                ),
+                origin: .botReply
+            ))
+        }
+
+        @Test("an unknown or absent origin does not break decoding")
+        func decodesUnknownOrAbsentOrigin() async {
+            let controller = DaemonController()
+
+            let unknown = #"{"type":"event","event":"message.started","botId":"2","messageId":"m-2","origin":"webhook"}"#
+            let unknownEvent = await controller.parseEvent("message.started", data: Data(unknown.utf8))
+            #expect(unknownEvent == .messageStarted(botID: "2", messageID: "m-2", origin: .unknown("webhook")))
+
+            // A daemon that cannot tell leaves the field out: the app then behaves as it
+            // did before origins existed. Treating that as `nil`, never as `person`.
+            let absent = #"{"type":"event","event":"message.started","botId":"2","messageId":"m-3"}"#
+            let absentEvent = await controller.parseEvent("message.started", data: Data(absent.utf8))
+            #expect(absentEvent == .messageStarted(botID: "2", messageID: "m-3", origin: nil))
+        }
     }
 
     // MARK: - End-to-end integration (opt-in: requires built daemon)
@@ -402,7 +946,7 @@ struct DaemonClientTests {
             try await Task.sleep(for: .milliseconds(200))
         }
 
-        /// Regression test for the bundled OAuth loader (nb-jysh).
+        /// Regression test for the bundled OAuth loader.
         ///
         /// Verifies that the built daemon (dist/daemon.mjs) emits an auth.prompt
         /// event with kind "select" immediately after auth.login (before any network

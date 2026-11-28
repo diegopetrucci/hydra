@@ -2,13 +2,13 @@
  * The only place in the daemon that constructs pi-ai Models.
  *
  * createModels(credentials?)   → MutableModels (production; Anthropic only)
- * createTestModels(credentials?) → { models, faux } (tests; faux provider)
+ * createTestModels(credentials?, options?) → { models, faux } (tests; faux provider)
  *
  * The faux/fake model is never registered by createModels(); it is only
  * reachable through the exported createTestModels() helper, which must never
  * be called from production paths.
  *
- * The default model is claude-sonnet-5-5 on the anthropic provider.
+ * Every bot runs on BOT_MODEL, the single model below; the user never picks one.
  * Honours ANTHROPIC_API_KEY from the environment (pi-ai resolves it by default).
  * With a Claude OAuth token (sk-ant-oat...), pi-ai's Anthropic provider
  * (dist/api/anthropic-messages.js) sends a claude-cli user-agent, x-app: cli,
@@ -23,23 +23,21 @@ import { registerBunOAuthFlows } from "@earendil-works/pi-ai/bun-oauth";
 
 export type { CredentialStore };
 
-export const DEFAULT_PROVIDER = "anthropic";
-export const DEFAULT_MODEL_ID = "claude-sonnet-5-5";
+/** A pi-ai model reference: the provider id and the model id within it. */
+export type BotModel = {
+  readonly provider: string;
+  readonly modelId: string;
+};
 
 /**
- * Anthropic models offered for new bots. Sonnet only for now (Diego, 13 Oct
- * 2026); Haiku 4.5 and Opus to be re-evaluated later. Existing bots keep
- * whatever model they were created with.
+ * The one model every bot runs on — the only model change to make to move every
+ * bot to another one. A bot's model is stored twice (its registry record and its
+ * conversation's `pi.agent` document), so changing this value moves every bot to
+ * it on the next daemon start; see DaemonCore's startup reconciliation. Nothing
+ * else needs to change: `models.list`, `bots.create` and the startup move all use
+ * this constant.
  */
-export const OFFERED_ANTHROPIC_MODEL_IDS: readonly string[] = [DEFAULT_MODEL_ID];
-
-/**
- * Whether a model may be listed and used for new bots. The allow list applies
- * to the anthropic provider only, so the test-only faux provider is unaffected.
- */
-export function isOfferedModel(provider: string, modelId: string): boolean {
-  return provider !== DEFAULT_PROVIDER || OFFERED_ANTHROPIC_MODEL_IDS.includes(modelId);
-}
+export const BOT_MODEL: BotModel = { provider: "anthropic", modelId: "claude-sonnet-5-5" };
 
 /** Build a production Models collection backed by the Anthropic provider. */
 export function createModels(credentials?: CredentialStore): MutableModels {
@@ -57,21 +55,53 @@ export function createModels(credentials?: CredentialStore): MutableModels {
 }
 
 /**
+ * The bot model of a test daemon: the pi-ai faux provider's default model, which
+ * createTestModels() below registers. Tests pass it to DaemonCore so that bots
+ * run on a model the test Models collection can serve. Never used in production.
+ */
+export const TEST_BOT_MODEL: BotModel = { provider: "faux", modelId: "faux-1" };
+
+/**
+ * Options for createTestModels().
+ */
+export interface TestModelsOptions {
+  /**
+   * Faux streaming rate in tokens a second.  Defaults to 0 (the fast rate).
+   */
+  tokensPerSecond?: number;
+}
+
+/**
+ * The faux streaming rate that keeps a response in flight long enough for real
+ * partials: see TestModelsOptions.tokensPerSecond.
+ */
+export const SLOW_FAUX_TOKENS_PER_SECOND = 3;
+
+/**
  * Build a test Models collection backed only by the pi-ai faux provider.
  * Must never be called from production code paths.
  */
-export async function createTestModels(credentials?: CredentialStore): Promise<{
+export async function createTestModels(
+  credentials?: CredentialStore,
+  options: TestModelsOptions = {},
+): Promise<{
   models: MutableModels;
   faux: import("@earendil-works/pi-ai/providers/faux").FauxProviderHandle;
 }> {
   const { fauxProvider } = await import("@earendil-works/pi-ai/providers/faux");
   const store = credentials ?? new InMemoryCredentialStore();
   const models = piCreateModels({ credentials: store });
-  // tokensPerSecond: 3 forces setTimeout delays (instead of microtasks) so that
-  // pi-durable's progress committer can commit partial answers and emit
-  // message_update / text_delta agent events during the response.
+  // tokensPerSecond defaults to 0: the faux provider then paces its chunks with
+  // queueMicrotask and no timers, so a test's turns finish as fast as the
+  // harness can observe them.  Opt into SLOW_FAUX_TOKENS_PER_SECOND (3) only in
+  // a test that needs the response to stay in flight in real time — the
+  // setTimeout delays then let pi-durable's progress committer commit partial
+  // answers and emit message_update / text_delta agent events mid-response.
   // tokenSize:{min:1,max:1} streams one character per token for max granularity.
-  const faux = fauxProvider({ tokensPerSecond: 3, tokenSize: { min: 1, max: 1 } });
+  const faux = fauxProvider({
+    tokensPerSecond: options.tokensPerSecond ?? 0,
+    tokenSize: { min: 1, max: 1 },
+  });
   models.setProvider(faux.provider);
   return { models, faux };
 }

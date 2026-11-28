@@ -10,7 +10,7 @@
  * Test (c) uses no model override (falls back to anthropic which has no
  * registered provider in createTestModels) so getAuth returns undefined → no intro.
  *
- * Acceptance tests per ticket nb-5tpo §6:
+ * Acceptance tests:
  *   (a) message.started + message.completed arrive after bots.create without bots.send.
  *       The user message the faux model saw starts with INTRO_MARKER and contains the name.
  *   (b) bots.history returns exactly one message (the assistant intro).
@@ -24,7 +24,8 @@ import { Harness, MemoryStorage, createRegistry } from "@earendil-works/pi-durab
 import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai/providers/faux";
 import type { FauxResponseFactory, FauxProviderHandle } from "@earendil-works/pi-ai/providers/faux";
 import type { TranscriptContext } from "@earendil-works/pi-ai";
-import { createTestModels } from "../src/models.js";
+import { BOT_MODEL, TEST_BOT_MODEL, createTestModels } from "../src/models.js";
+import type { BotModel } from "../src/models.js";
 import { DaemonCore } from "../src/daemon-core.js";
 import { INTRO_MARKER } from "../src/system-prompt.js";
 import type { ProtocolEvent } from "../src/protocol.js";
@@ -51,8 +52,12 @@ type MsgResult = { id: string; role: string; text: string; createdAt: string };
 /**
  * Build a DaemonCore with intro ENABLED (the production default).
  * Returns the core, events array, and the faux provider handle.
+ *
+ * `botModel` defaults to the faux model, which resolves auth, so the intro
+ * fires. Pass BOT_MODEL for the signed-out case: the faux collection does not
+ * register the anthropic provider, so getAuth() finds nothing.
  */
-async function makeIntroCore(): Promise<{
+async function makeIntroCore(botModel: BotModel = TEST_BOT_MODEL): Promise<{
   core: DaemonCore;
   events: ProtocolEvent[];
   faux: FauxProviderHandle;
@@ -70,7 +75,24 @@ async function makeIntroCore(): Promise<{
 
   const events: ProtocolEvent[] = [];
   // enableIntro defaults to true; leave the default so the intro fires.
-  const core = new DaemonCore(harness, models, (ev) => events.push(ev), ctx);
+  const core = new DaemonCore(
+    harness,
+    models,
+    (ev) => events.push(ev),
+    ctx,
+    undefined,
+    undefined,
+    [],
+    undefined,
+    undefined, // enableIntro defaults to true
+    undefined,
+    undefined,
+    botModel,
+    // memory, createPrimaryBot: no BOSSMAN at startup — these tests create their
+    // own bot and queue exactly one faux response for its intro.
+    undefined,
+    false,
+  );
   await core.start();
   return { core, events, faux };
 }
@@ -185,17 +207,17 @@ describe("bot intro turn", () => {
   });
 
   it("(c) with no credentials, bots.create succeeds and no message.* or bot.error events follow", async () => {
-    const { core, events } = await makeIntroCore();
+    // The production bot model: createTestModels() registers only the faux
+    // provider, so getAuth("anthropic") returns undefined → the intro is skipped.
+    const { core, events } = await makeIntroCore(BOT_MODEL);
     // No faux response queued — intro must NOT fire.
 
-    // Use default model (anthropic/claude-sonnet-5-5). createTestModels() only
-    // registers the faux provider, so getAuth("anthropic") returns undefined → intro skipped.
     const createRes = await core.handleRequest({
       id: "r1",
       type: "bots.create",
       name: "No Creds Bot",
       instructions: "",
-      // No model → defaults to anthropic/claude-sonnet-5-5 (no provider registered)
+      // No model → the bot model (anthropic/claude-sonnet-5-5, no provider registered)
     });
     expect(createRes).toMatchObject({ type: "result" });
     const botId = (createRes as { result: BotResult }).result.id;

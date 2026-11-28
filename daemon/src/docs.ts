@@ -10,13 +10,21 @@
  */
 
 import { defineDoc } from "@earendil-works/pi-durable";
-import { DEFAULT_MODEL_ID, DEFAULT_PROVIDER } from "./models.js";
+import { BOT_MODEL } from "./models.js";
 import type { BotInfo } from "./protocol.js";
 import { formatModelRef } from "./protocol.js";
+
+/**
+ * A bot's role: "primary" for the one main bot (BOSSMAN) every user gets, and
+ * "" for every bot the app creates.  Only the daemon makes a primary bot.  A
+ * record stored before roles existed has no role field and reads as "".
+ */
+export type BotRole = "" | "primary";
 
 /** Typed view of one stored bot.  All values are strings so the record is a JsonValue. */
 export interface StoredBotMeta {
   name: string;
+  role: BotRole;
   createdAt: string;
   /** pi-ai provider id, e.g. "anthropic". */
   provider: string;
@@ -35,6 +43,8 @@ export interface StoredBotMeta {
  * StoredBotMeta at call sites.
  */
 export const BotsRegistryDoc = defineDoc<{ bots: Record<string, Record<string, string>> }>({
+  // One record per bot, keyed by conversation id; its fields are StoredBotMeta
+  // (name, role, createdAt, provider, modelId, instructions, last message).
   kind: "hydra.bots-registry",
   version: 1,
   scope: "session",
@@ -43,9 +53,15 @@ export const BotsRegistryDoc = defineDoc<{ bots: Record<string, Record<string, s
 
 // ─── Serialisation helpers ────────────────────────────────────────────────────
 
+/** A stored role: the one known role, or "" for a missing field and anything else. */
+function botRole(value: string | undefined): BotRole {
+  return value === "primary" ? "primary" : "";
+}
+
 export function metaToRecord(meta: StoredBotMeta): Record<string, string> {
   return {
     name: meta.name,
+    role: meta.role,
     createdAt: meta.createdAt,
     provider: meta.provider,
     modelId: meta.modelId,
@@ -58,6 +74,7 @@ export function metaToRecord(meta: StoredBotMeta): Record<string, string> {
 export function recordToMeta(rec: Record<string, string>): StoredBotMeta {
   return {
     name: rec["name"] ?? "",
+    role: botRole(rec["role"]),
     createdAt: rec["createdAt"] ?? "",
     provider: rec["provider"] ?? "",
     modelId: rec["modelId"] ?? "",
@@ -76,8 +93,9 @@ export function metaToBotInfo(id: string, meta: StoredBotMeta): BotInfo {
   return {
     id,
     name: meta.name,
+    primary: meta.role === "primary",
     instructions: meta.instructions,
-    model: formatModelRef(meta.provider || DEFAULT_PROVIDER, meta.modelId || DEFAULT_MODEL_ID),
+    model: formatModelRef(meta.provider || BOT_MODEL.provider, meta.modelId || BOT_MODEL.modelId),
     createdAt: meta.createdAt,
     lastMessagePreview: meta.lastMessagePreview,
     lastMessageAt: meta.lastMessageAt,

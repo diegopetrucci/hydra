@@ -20,24 +20,29 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai/providers/faux";
 import type { FauxProviderHandle } from "@earendil-works/pi-ai/providers/faux";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
-import { createTestModels } from "../src/models.js";
+import { SLOW_FAUX_TOKENS_PER_SECOND, TEST_BOT_MODEL, createTestModels } from "../src/models.js";
 import { DaemonCore } from "../src/daemon-core.js";
 import { acquireLock, releaseLock, LockError } from "../src/lock.js";
 import { describeError } from "../src/describe-error.js";
 import { FileCredentialStore } from "../src/credential-store.js";
-import type { ProtocolEvent } from "../src/protocol.js";
+import type { MessageDeltaEvent, ProtocolEvent } from "../src/protocol.js";
 
 const ctx = BACKGROUND_CONTEXT;
 
 // ─── Test helpers ─────────────────────────────────────────────────────────────
 
-async function makeCore(storage: Storage = new MemoryStorage()): Promise<{
+async function makeCore(
+  storage: Storage = new MemoryStorage(),
+  options: { tokensPerSecond?: number } = {},
+): Promise<{
   core: DaemonCore;
   events: ProtocolEvent[];
   faux: FauxProviderHandle;
   harness: Harness;
 }> {
-  const { models, faux } = await createTestModels();
+  const { models, faux } = await createTestModels(undefined, {
+    tokensPerSecond: options.tokensPerSecond,
+  });
   // partialIntervalMs: 100 gives pi-durable time to commit progress so that
   // message_update / text_delta agent events fire during the response.
   const harness = await Harness.open(
@@ -62,6 +67,11 @@ async function makeCore(storage: Storage = new MemoryStorage()): Promise<{
     [],
     undefined,
     false,
+    undefined,
+    undefined,
+    TEST_BOT_MODEL,
+    undefined, // memory
+    false, // createPrimaryBot
   );
   await core.start();
   return { core, events, faux, harness };
@@ -111,7 +121,10 @@ describe("hello command", () => {
 
 describe("bots.create and bots.send – streamed events", () => {
   it("emits message.delta and message.completed after sending", async () => {
-    const { core, faux, events } = await makeCore();
+    // Slow faux rate: the response must stay in flight long enough for a delta.
+    const { core, faux, events } = await makeCore(undefined, {
+      tokensPerSecond: SLOW_FAUX_TOKENS_PER_SECOND,
+    });
 
     faux.setResponses([fauxAssistantMessage(fauxText("Hello from bot!"))]);
 
@@ -139,12 +152,14 @@ describe("bots.create and bots.send – streamed events", () => {
       events.some((e) => e.event === "message.completed" && "botId" in e && e.botId === botId),
     );
 
-    const deltas = events.filter(
-      (e) => e.event === "message.delta" && "botId" in e && e.botId === botId,
-    );
-    const completed = events.find(
+    const isBotDelta = (e: ProtocolEvent): e is MessageDeltaEvent =>
+      e.event === "message.delta" && "botId" in e && e.botId === botId;
+
+    const deltas = events.filter(isBotDelta);
+    const completedIndex = events.findIndex(
       (e) => e.event === "message.completed" && "botId" in e && e.botId === botId,
-    ) as CompletedEvent | undefined;
+    );
+    const completed = events[completedIndex] as CompletedEvent | undefined;
 
     // At least one delta (faux streams token by token).
     expect(deltas.length).toBeGreaterThan(0);
@@ -155,6 +170,26 @@ describe("bots.create and bots.send – streamed events", () => {
       botId,
       message: { role: "assistant", text: expect.stringContaining("Hello from bot!") },
     });
+
+    // Real streaming, not just the end-of-message synthesis: at least one delta
+    // must arrive BEFORE message.completed, on the same messageId, carrying a
+    // strict prefix of the final text.  src/bot-watcher.ts synthesises one
+    // full-text delta at message_end (~549-567) immediately before
+    // message.completed, and any tail delta emitted there is a suffix of the
+    // text already streamed — so if partial commits stop happening this fails.
+    expect(completedIndex).toBeGreaterThan(0);
+    const finalText = completed?.message.text ?? "";
+    const partial = events
+      .slice(0, completedIndex)
+      .filter(isBotDelta)
+      .find(
+        (e) =>
+          e.messageId === completed?.messageId &&
+          e.text.length > 0 &&
+          e.text.length < finalText.length &&
+          finalText.startsWith(e.text),
+      );
+    expect(partial, "expected a partial message.delta before message.completed").toBeDefined();
 
     // message.completed carries both a streaming messageId and a durable message.id.
     expect(typeof completed?.messageId).toBe("string");
@@ -328,7 +363,23 @@ describe("persistence across reopens", () => {
         { models: models2, registry: createRegistry() },
         ctx,
       );
-      const core2 = new DaemonCore(harness2, models2, () => {}, ctx);
+      // Same faux bot model as the first session: reopening must not move the bot.
+      const core2 = new DaemonCore(
+        harness2,
+        models2,
+        () => {},
+        ctx,
+        undefined,
+        undefined,
+        [],
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        TEST_BOT_MODEL,
+        undefined, // memory
+        false, // createPrimaryBot: this bot was created by the first session
+      );
       await core2.start();
 
       const listRes = await core2.handleRequest({ id: "r4", type: "bots.list" });
@@ -528,7 +579,22 @@ describe("item 1  async handler errors preserve the request id", () => {
     // Restore unused orig to avoid lint noise.
     void origModify;
 
-    const core = new DaemonCore(harness, models, (ev) => events.push(ev), ctx, throwingStore);
+    const core = new DaemonCore(
+      harness,
+      models,
+      (ev) => events.push(ev),
+      ctx,
+      throwingStore,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      false /* createPrimaryBot */,
+    );
     await core.start();
 
     const res = await core.handleRequest({
@@ -750,7 +816,7 @@ describe("re-review (d)  lock temp file co-located with daemon.pid", () => {
   });
 });
 
-describe("offered models (production provider)", () => {
+describe("single bot model (production provider)", () => {
   async function makeProdCore(): Promise<DaemonCore> {
     const { createModels } = await import("../src/models.js");
     const models = createModels();
@@ -769,12 +835,17 @@ describe("offered models (production provider)", () => {
       [],
       undefined,
       false,
+      undefined, // connectors
+      undefined, // routines
+      undefined, // botModel
+      undefined, // memory
+      false, // createPrimaryBot: these tests are about the model, not BOSSMAN
     );
     await core.start();
     return core;
   }
 
-  it("models.list returns only Sonnet 5.5", async () => {
+  it("models.list returns exactly the bot model (Anthropic Sonnet 5.5)", async () => {
     const core = await makeProdCore();
     const res = (await core.handleRequest({ id: "1", type: "models.list" })) as {
       result: { provider: string; modelId: string; default: boolean }[];
@@ -785,13 +856,13 @@ describe("offered models (production provider)", () => {
     expect(res.result[0]?.default).toBe(true);
   });
 
-  it("bots.create rejects an unoffered anthropic model and accepts omitted model", async () => {
+  it("bots.create rejects another Anthropic model and accepts an omitted model", async () => {
     const core = await makeProdCore();
     const bad = (await core.handleRequest({
       id: "2",
       type: "bots.create",
       name: "B",
-      model: "anthropic/claude-haiku-4-5",
+      model: "anthropic/claude-haiku-4-5", // Haiku is gone: every bot runs on the bot model.
     })) as { type: string; error?: { code: string } };
     expect(bad.type).toBe("error");
     expect(bad.error?.code).toBe("bad_request");

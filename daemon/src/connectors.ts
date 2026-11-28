@@ -1,7 +1,7 @@
 /**
  * connectors.ts
  *
- * MCP connectors (Sentry, Notion, Swarmia, Amplitude) on @earendil-works/pi-mcp. Connectors belong
+ * MCP connectors (Sentry, Notion, Swarmia, Amplitude, Granola) on @earendil-works/pi-mcp. Connectors belong
  * to the account: every bot may use every connected connector.
  *
  * The daemon never opens the browser; it emits connector.signInUrl so the app
@@ -52,6 +52,11 @@ export const CONNECTORS: readonly ConnectorDef[] = [
   // only `mcp:read mcp:write` here (no offline_access), so a refresh token is unconfirmed until
   // the first real sign-in.
   { id: "amplitude", name: "Amplitude", url: "https://mcp.amplitude.com/mcp" },
+  // Spike, 12 Nov 2026: dynamic client registration accepts a public client
+  // (token_endpoint_auth_method none) on the loopback redirect, pi-mcp requests only the `mcp`
+  // scope from the protected-resource metadata and Granola still issues a refresh token.
+  // Access tokens last 6 h (expires_in 21600); 20 tools listed.
+  { id: "granola", name: "Granola", url: "https://mcp.granola.ai/mcp" },
 ];
 
 /** Fixed loopback port: the dynamic client registration is tied to this redirect URL. */

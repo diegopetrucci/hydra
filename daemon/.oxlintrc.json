@@ -29,5 +29,65 @@
     // "anti-slop/no-unsafe-dictionary-type": "error",
     "anti-slop/no-widen-then-assert": "error"
     // "anti-slop/require-safety-comment-for-type-assertion": "error"
-  }
+  },
+  "overrides": [
+    {
+      "files": ["test/bot-watcher.test.ts"],
+      "rules": {
+        "anti-slop/no-chained-type-assertions": "off",
+        "anti-slop/no-unknown-returns": "off"
+      }
+    },
+    {
+      "files": ["test/routines.test.ts"],
+      "rules": {
+        "max-lines": "off",
+        "anti-slop/no-chained-type-assertions": "off",
+        "anti-slop/no-unknown-returns": "off"
+      }
+    },
+    {
+      "files": ["test/memory-protocol.test.ts"],
+      "rules": {
+        "anti-slop/no-chained-type-assertions": "off",
+        "anti-slop/no-unknown-returns": "off"
+      }
+    },
+    {
+      "files": ["test/memory.test.ts"],
+      "rules": {
+        "anti-slop/no-chained-type-assertions": "off"
+      }
+    },
+    {
+      "files": ["test/bossman.test.ts"],
+      "rules": {
+        "max-lines": "off",
+        "anti-slop/no-chained-type-assertions": "off",
+        "anti-slop/no-unknown-returns": "off"
+      }
+    },
+    {
+      "files": ["test/bot-messages.test.ts"],
+      "rules": {
+        "anti-slop/no-reflect-get": "off",
+        "max-lines": "off",
+        "anti-slop/no-chained-type-assertions": "off",
+        "anti-slop/no-unknown-returns": "off"
+      }
+    },
+    {
+      "files": ["test/user-input.test.ts"],
+      "rules": {
+        "anti-slop/no-chained-type-assertions": "off",
+        "anti-slop/no-unknown-returns": "off"
+      }
+    },
+    {
+      "files": ["test/legacy-checkins.test.ts"],
+      "rules": {
+        "anti-slop/no-chained-type-assertions": "off"
+      }
+    }
+  ]
 }

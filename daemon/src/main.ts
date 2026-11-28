@@ -19,6 +19,7 @@ import { homedir } from "node:os";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { ensurePrivateDir } from "./private-dir.js";
+import type { HarnessSettings } from "@earendil-works/pi-durable";
 import { createShutdown } from "./shutdown.js";
 import { exitOnSessionFailure } from "./session-failure.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -37,8 +38,18 @@ import {
   resetWebToolsBudget,
 } from "./web-tools.js";
 import { hydraExtension } from "./system-prompt.js";
-import { createSchedulesExtension, SCHEDULE_TOOL_NAMES } from "./schedules.js";
+import { createRoutinesExtension } from "./routines.js";
+import { ROUTINE_TOOL_NAMES } from "./routine-tools.js";
 import { createCiWatchExtension, CI_TOOL_NAMES } from "./ci-watch.js";
+import { createMemoryExtension } from "./memory.js";
+import { MEMORY_TOOL_NAMES } from "./memory-tools.js";
+import { BOSSMAN_TOOL_NAMES, createBossmanExtension, defaultBotExtensions } from "./bossman.js";
+import { DISCOVERY_TOOL_NAMES, createBotDiscoveryExtension } from "./bot-discovery.js";
+import {
+  BOT_MESSAGE_TOOL_NAMES,
+  createBotMessagingExtension,
+  queuePlacementProblem,
+} from "./bot-messages.js";
 import { describeError } from "./describe-error.js";
 
 const DATA_DIR_ENV = "HYDRA_DATA_DIR";
@@ -87,12 +98,38 @@ async function main(): Promise<void> {
   registry.install(hydraExtension);
   registry.install(webToolsExtension);
 
-  const { extension: schedulesExtension, setHarness: setSchedulesHarness } =
-    createSchedulesExtension(); // production: minIntervalMs=60_000, maxSchedules=5
-  registry.install(schedulesExtension);
+  // Routines replace the old schedules: production limits of 5 per bot and a
+  // 5-minute minimum interval come from the defaults.
+  const { extension: routinesExtension, service: routines } = createRoutinesExtension();
+  registry.install(routinesExtension);
 
   const { extension: ciWatchExtension, setHarness: setCiWatchHarness } = createCiWatchExtension(); // production: pollMs=60_000, real gh
   registry.install(ciWatchExtension);
+
+  // Bot memory and the shared about-you fields: the remember / update_memory /
+  // forget tools plus the <about-you> and <memory> prompt sections.  Installed
+  // after the other extensions so those sections render after theirs.
+  const { extension: memoryExtension, service: memory } = createMemoryExtension();
+  registry.install(memoryExtension);
+
+  // The bot roster every bot may read: list_bots and describe_bot, with no
+  // prompt section.  Installed like any other extension, so the default
+  // selection below gives it to every bot, BOSSMAN included.
+  const discovery = createBotDiscoveryExtension();
+  registry.install(discovery.extension);
+
+  // Bot-to-bot messaging: its `message_bot` tool and the exchange ledger it
+  // writes.  Installed like any other extension, so the default selection below
+  // gives it to every bot, BOSSMAN included.
+  const messaging = createBotMessagingExtension();
+  registry.install(messaging.extension);
+
+  // BOSSMAN's own extension: the fixed <bossman> section and the create_bot
+  // tool.  Installed last so its section renders after the others, and left out
+  // of the default selection below, so only BOSSMAN's conversation runs it;
+  // DaemonCore selects it there (see `useBossman`).
+  const bossman = createBossmanExtension();
+  registry.install(bossman.extension);
 
   // Set PI_CODING_AGENT_DIR to <dataDir>/web-access (0700) so that the web
   // tools can locate their settings and cache directory.  A pre-existing
@@ -111,7 +148,33 @@ async function main(): Promise<void> {
   // Connector tools, tool_search and their prompt section follow connector state at runtime.
   attachConnectorTools(registry, connectors);
 
-  const harness = await Harness.open(storage, { models, registry }, BACKGROUND_CONTEXT);
+  // Harness-wide run policy.  The default extension selection is every installed
+  // extension except BOSSMAN's own, which only BOSSMAN's conversation selects.  A
+  // getter, not a list: extensions are installed while the daemon runs (a
+  // connector's tools and tool_search, through attachConnectorTools), and those
+  // must be selected for every bot, including bots created afterwards.
+  const harnessSettings: HarnessSettings = {
+    get extensions() {
+      return defaultBotExtensions(registry);
+    },
+  };
+
+  // Bot-to-bot messaging depends on pi-durable's default followUpMode: a delivery
+  // is a queued follow-up, and placing several queued inputs in one run would let
+  // a bot message inherit the origin of the person's message before it.  Fail at
+  // startup rather than at the first handoff.
+  const placementProblem = queuePlacementProblem(harnessSettings);
+  if (placementProblem !== undefined) throw new Error(placementProblem);
+
+  const harness = await Harness.open(
+    storage,
+    {
+      models,
+      registry,
+      settings: harnessSettings,
+    },
+    BACKGROUND_CONTEXT,
+  );
 
   // Track every in-flight handleRequest promise so we can drain them before exit.
   const inFlight = new Set<Promise<void>>();
@@ -126,7 +189,12 @@ async function main(): Promise<void> {
     closeCore: async () => {
       await core?.close();
     },
-    closeHarness: () => harness.close(BACKGROUND_CONTEXT),
+    closeHarness: async () => {
+      // Stop the routines' non-durable sweeps first: a queued-expiry timer that
+      // outlived the Session could only fail against a closed harness.
+      routines.stop();
+      await harness.close(BACKGROUND_CONTEXT);
+    },
     setExitCode: (code) => {
       process.exitCode = code;
     },
@@ -137,9 +205,11 @@ async function main(): Promise<void> {
   // with code 1 so the app restarts us.
   exitOnSessionFailure(harness.closed, { shutdown });
 
-  // Late-bind the harness to the schedules extension so cancel_schedule can call abortTask.
-  setSchedulesHarness(harness);
+  // Late-bind the harness to the extensions that need it.
+  routines.setHarness(harness);
   setCiWatchHarness(harness);
+  memory.setHarness(harness);
+  messaging.service.setHarness(harness);
 
   const emitEvent = (event: ProtocolEvent): void => writeStdout(event);
   core = new DaemonCore(
@@ -149,11 +219,29 @@ async function main(): Promise<void> {
     BACKGROUND_CONTEXT,
     credStore,
     (p, t, i) => models.login(p, t, i),
-    [...WEB_TOOL_NAMES, ...SCHEDULE_TOOL_NAMES, ...CI_TOOL_NAMES],
+    [
+      ...WEB_TOOL_NAMES,
+      ...CI_TOOL_NAMES,
+      ...ROUTINE_TOOL_NAMES,
+      ...MEMORY_TOOL_NAMES,
+      ...DISCOVERY_TOOL_NAMES,
+      ...BOT_MESSAGE_TOOL_NAMES,
+      ...BOSSMAN_TOOL_NAMES,
+    ],
     resetWebToolsBudget,
     true,
     connectors,
+    routines,
+    undefined, // botModel: production always runs the default, BOT_MODEL
+    memory,
+    true, // createPrimaryBot: production always creates BOSSMAN
+    messaging.service,
   );
+  // The extensions are built before the core exists: bind their tools to it
+  // here, before start() creates or configures BOSSMAN.
+  core.useBotDiscovery(discovery);
+  core.useBotMessaging(messaging);
+  core.useBossman(bossman);
   await core.start();
 
   process.stderr.write(`[hydra-daemon] Started (pid ${process.pid}, data: ${dataDir})\n`);

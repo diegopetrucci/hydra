@@ -1,4 +1,4 @@
-import AppFeature
+@testable import AppFeature
 import ComposableArchitecture
 import DaemonClient
 import Foundation
@@ -33,9 +33,79 @@ private let stubAuthStatus = AuthStatusResult(
     providers: [ProviderStatus(providerID: "anthropic", type: "api_key", source: "stored")]
 )
 
+// MARK: - Main bot fixtures
+
+/// The data directory's main bot. Its last activity is older than `stubRecentlyActiveBot`'s,
+/// so only the primary flag can put it first.
+private let stubMainBot = Bot(
+    id: "bossman",
+    name: "BOSSMAN",
+    isPrimary: true,
+    instructions: "",
+    model: "anthropic/claude-sonnet-5-5",
+    createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+    lastMessagePreview: "Morning! What's on today?",
+    lastMessageAt: Date(timeIntervalSince1970: 1_700_000_000)
+)
+
+private let stubRecentlyActiveBot = Bot(
+    id: "2",
+    name: "Coder",
+    instructions: "Write code.",
+    model: "anthropic/claude-sonnet-5-5",
+    createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+    lastMessageAt: Date(timeIntervalSince1970: 1_700_100_000)
+)
+
+private let stubIdleBot = Bot(
+    id: "3",
+    name: "Helper",
+    instructions: "Be helpful.",
+    model: "anthropic/claude-sonnet-5-5",
+    createdAt: Date(timeIntervalSince1970: 1_699_000_000)
+)
+
 private let stubNoCredentialStatus = AuthStatusResult(
     providers: [ProviderStatus(providerID: "anthropic", type: nil, source: nil)]
 )
+
+/// Every origin that must notify exactly as it did before the field existed, plus an
+/// unknown one and an absent one.
+private let notifyingOrigins: [MessageOrigin?] = [
+    .person, .routine, .ci, .intro, .botReply, .unknown("webhook"), nil,
+]
+
+/// One bot-to-bot item as the daemon sends it, in `bots.history` and `bot.messages` alike.
+private func botMessageItem() -> Message {
+    Message(
+        id: "exchange-4-reply",
+        role: "bot",
+        text: "The deploy is green.",
+        createdAt: Date(timeIntervalSince1970: 1_700_000_120),
+        botMessage: BotMessage(
+            exchangeID: "4",
+            kind: .reply,
+            botID: "3",
+            botName: "Release Bot",
+            entryID: "104"
+        )
+    )
+}
+
+/** A delivery another bot made into a chat, as `bot.messages` brings it. */
+private func botRequestItem(
+    id: String = "exchange-5-request",
+    exchangeID: String = "5",
+    at: Date = Date(timeIntervalSince1970: 1_700_000_060)
+) -> Message {
+    Message(
+        id: id,
+        role: "bot",
+        text: "What changed in the deploy?",
+        createdAt: at,
+        botMessage: BotMessage(exchangeID: exchangeID, kind: .request, botID: "3", botName: "Release Bot")
+    )
+}
 
 // MARK: - AppFeatureTests
 
@@ -388,6 +458,79 @@ struct AppFeatureTests {
         await store.send(.botSelected("1"))
     }
 
+    // MARK: - Main bot
+
+    @Test("the main bot is listed first whatever its last activity")
+    func mainBotSortsFirst() {
+        let state = AppFeature.State(
+            bots: IdentifiedArray(uniqueElements: [stubIdleBot, stubRecentlyActiveBot, stubMainBot])
+        )
+
+        // BOSSMAN was the least recently active, yet the primary flag keeps it on top;
+        // the rest keep the newest-first order.
+        #expect(state.sidebarBots.map(\.id) == ["bossman", "2", "3"])
+    }
+
+    @Test("bots.load selects the main bot when nothing is selected yet")
+    func botsLoadedSelectsMainBot() async {
+        let bots = [stubIdleBot, stubMainBot]
+        let store = TestStore(initialState: AppFeature.State(daemonStatus: .connected)) {
+            AppFeature()
+        }
+
+        await store.send(.botsLoaded(bots)) {
+            $0.bots = IdentifiedArray(uniqueElements: bots)
+            $0.hasLoadedBots = true
+        }
+        await store.receive(\.botSelected) {
+            $0.selectedBotID = "bossman"
+            $0.chat = ChatFeature.State(botID: "bossman", botName: "BOSSMAN")
+        }
+    }
+
+    @Test("bots.load keeps a selection the user already made")
+    func botsLoadedKeepsExistingSelection() async {
+        let reloaded = [stubMainBot, stubRecentlyActiveBot]
+        let store = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                selectedBotID: "2",
+                daemonStatus: .connected,
+                chat: ChatFeature.State(botID: "2", botName: "Coder")
+            )
+        ) {
+            AppFeature()
+        }
+
+        // Exhaustive: no .botSelected effect, so the main bot never takes the open chat.
+        await store.send(.botsLoaded(reloaded)) {
+            $0.bots = IdentifiedArray(uniqueElements: reloaded)
+            $0.hasLoadedBots = true
+        }
+    }
+
+    @Test("a notification tapped before bots load is not replaced by the main bot")
+    func notificationSelectionSurvivesBotsLoad() async {
+        let bots = [stubMainBot, stubRecentlyActiveBot]
+        let store = TestStore(initialState: AppFeature.State(daemonStatus: .connected)) {
+            AppFeature()
+        } withDependencies: {
+            $0.appWindowClient.openMain = {}
+        }
+
+        await store.send(.notificationTapped(botID: "2"))
+        await store.receive(\.botSelected) {
+            $0.selectedBotID = "2"
+        }
+        await store.finish()
+
+        // The list arriving later must not open BOSSMAN over the tapped bot's chat.
+        await store.send(.botsLoaded(bots)) {
+            $0.bots = IdentifiedArray(uniqueElements: bots)
+            $0.hasLoadedBots = true
+        }
+    }
+
     // MARK: - New bot
 
     @Test("newBotSheetDismissed re-requests composer focus only when a chat is open")
@@ -545,7 +688,7 @@ struct AppFeatureTests {
             AppFeature()
         }
 
-        await store.send(.daemonEvent(.botError(botID: "1", code: "auth_required", message: "No credentials"))) {
+        await store.send(.daemonEvent(.botError(botID: "1", code: "auth_required", message: "No credentials", background: false))) {
             $0.isSignedIn = false
             $0.login = LoginFeature.State()
         }
@@ -598,9 +741,45 @@ struct AppFeatureTests {
             AppFeature()
         }
 
-        await store.send(.daemonEvent(.botError(botID: "1", code: "auth_required", message: "No credentials"))) {
+        await store.send(.daemonEvent(.botError(botID: "1", code: "auth_required", message: "No credentials", background: false))) {
             $0.isSignedIn = false
             $0.login = LoginFeature.State()
+        }
+    }
+
+    @Test("a bot.error for the open chat is forwarded with the daemon's background marker")
+    func botErrorForwardsBackgroundMarker() async {
+        let store = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                selectedBotID: "1",
+                daemonStatus: .connected,
+                chat: chatState()
+            )
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+            $0.uuid = .constant(UUID(uuidString: "00000000-0000-0000-0000-0000000000AB")!)
+        }
+
+        await store.send(
+            .daemonEvent(
+                .botError(botID: "1", code: "generation_failed", message: "Generation failed.", background: true)
+            )
+        )
+        // The marker survives the hop: the inline error offers no Retry.
+        await store.receive(\.chat) {
+            $0.chat?.activity = .idle
+            $0.chat?.messages = [
+                ChatMessage(
+                    id: "00000000-0000-0000-0000-0000000000AB",
+                    role: "assistant",
+                    text: "Generation failed.",
+                    createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+                    kind: .botError(message: "Generation failed.", retryClientMessageID: nil)
+                )
+            ]
         }
     }
 
@@ -622,32 +801,6 @@ struct AppFeatureTests {
             $0.isSignedIn = false
             $0.login = LoginFeature.State()
         }
-    }
-
-    @Test("API key path: save key completes and dismisses login")
-    func apiKeyPathSavesAndDismissesLogin() async {
-        var initial = LoginFeature.State()
-        initial.screen = .apiKeyEntry
-        let store = TestStore(
-            initialState: initial
-        ) {
-            LoginFeature()
-        } withDependencies: {
-            $0.daemonClient.authSetAPIKey = { _, _ in true }
-        }
-
-        await store.send(.set(\.apiKey, "sk-ant-test")) {
-            $0.apiKey = "sk-ant-test"
-        }
-        await store.send(.submitAPIKeyButtonTapped) {
-            $0.isLoading = true
-            $0.errorMessage = nil
-        }
-        await store.receive(\._apiKeySaved) {
-            $0.isLoading = false
-            $0.isCompleted = true
-        }
-        await store.receive(\.delegate)  // .authenticated
     }
 
     /// Gap (7): replaced withMainSerialExecutor with continuation-based control.
@@ -795,6 +948,294 @@ struct AppFeatureTests {
         await store.finish()
 
         #expect(notifPosted.value)
+    }
+
+    // MARK: - Bot-to-bot notifications
+
+    @Test("a run another bot started posts no notification but still bumps unread")
+    func botRequestRunDoesNotNotify() async {
+        let notifPosted = LockIsolated(false)
+        // Narration counts too: every message of the run carries the same origin.
+        let narration = Message(
+            id: "201",
+            role: "assistant",
+            text: "Asking Release Bot for the deploy status.",
+            createdAt: Date(timeIntervalSince1970: 1_700_000_100)
+        )
+
+        let store = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                selectedBotID: "1", // Bot "2" is NOT selected, so it would normally notify.
+                daemonStatus: .connected
+            )
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.notificationsClient.post = { _, _, _, _ in notifPosted.setValue(true) }
+        }
+
+        await store.send(.daemonEvent(.messageCompleted(
+            botID: "2",
+            messageID: "msg-bot-request",
+            message: narration,
+            origin: .botRequest
+        ))) {
+            // Nobody asked bot 2's chat, so there is nothing to announce — but something
+            // arrived there, so the sidebar row shows its dot.
+            $0.unreadCounts["2"] = 1
+        }
+
+        await store.finish()
+        #expect(!notifPosted.value)
+        #expect(store.state.unreadCounts["2"] == 1)
+    }
+
+    @Test("every origin but botRequest still notifies", arguments: notifyingOrigins)
+    func otherOriginsStillNotify(origin: MessageOrigin?) async {
+        let notifPosted = LockIsolated(false)
+        let message = Message(
+            id: "202",
+            role: "assistant",
+            text: "The deploy is green.",
+            createdAt: Date(timeIntervalSince1970: 1_700_000_100)
+        )
+
+        let store = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                selectedBotID: "1",
+                daemonStatus: .connected
+            )
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.notificationsClient.post = { _, _, _, _ in notifPosted.setValue(true) }
+        }
+
+        await store.send(.daemonEvent(.messageCompleted(
+            botID: "2",
+            messageID: "msg-\(origin?.rawValue ?? "absent")",
+            message: message,
+            origin: origin
+        ))) {
+            $0.unreadCounts["2"] = 1
+        }
+
+        await store.finish()
+        #expect(notifPosted.value, "origin \(origin?.rawValue ?? "absent") must notify as before")
+    }
+
+    @Test("bot.messages reaches the open chat")
+    func botMessagesReachesTheOpenChat() async {
+        let item = botMessageItem()
+        let store = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                selectedBotID: "1",
+                daemonStatus: .connected,
+                chat: ChatFeature.State(botID: "1", botName: "Helper")
+            )
+        ) {
+            AppFeature()
+        }
+
+        await store.send(.daemonEvent(.botMessages(botID: "1", messages: [item])))
+        await store.receive(\.chat) {
+            $0.chat?.messages = [ChatMessage.from(item)]
+        }
+    }
+
+    @Test("a reply from another chat changes neither unread nor notifications")
+    func botMessagesForAnotherChatIsQuiet() async {
+        let store = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                selectedBotID: "1",
+                daemonStatus: .connected,
+                chat: ChatFeature.State(botID: "1", botName: "Helper")
+            )
+        ) {
+            AppFeature()
+        }
+
+        // A reply comes back to the chat whose own relay run reports it through
+        // `message.completed`; the item itself adds nothing. Only a delivery marks its
+        // recipient's chat unread (see the request tests below).
+        await store.send(.daemonEvent(.botMessages(botID: "2", messages: [botMessageItem()])))
+        #expect(store.state.unreadCounts.isEmpty)
+    }
+
+    // MARK: - Bot-to-bot requests and unread
+
+    @Test("a request marks its chat unread without a notification, once however often it is sent")
+    func botRequestMarksUnreadOnce() async {
+        let notifPosted = LockIsolated(false)
+        let request = botRequestItem()
+
+        let store = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                selectedBotID: "1", // Bot "2" is NOT selected: its chat is not on screen.
+                daemonStatus: .connected,
+                chat: ChatFeature.State(botID: "1", botName: "Helper")
+            )
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.notificationsClient.post = { _, _, _, _ in notifPosted.setValue(true) }
+        }
+
+        // A bot that answers only NO_REPLY emits no `message.completed`, so the delivery
+        // itself is what makes its chat unread — with no banner, because nobody asked it.
+        await store.send(.daemonEvent(.botMessages(botID: "2", messages: [request]))) {
+            $0.seenBotRequestIDs = [request.id]
+            $0.unreadCounts["2"] = 1
+        }
+
+        // The daemon re-sends the same item when it catches up: the same message, not
+        // another one.
+        await store.send(.daemonEvent(.botMessages(botID: "2", messages: [request], resync: true)))
+        #expect(store.state.unreadCounts["2"] == 1)
+
+        await store.finish()
+        #expect(!notifPosted.value)
+    }
+
+    @Test("a request for the chat on screen is not unread")
+    func botRequestInWatchedChatStaysRead() async {
+        let request = botRequestItem()
+        let store = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                selectedBotID: "2",
+                daemonStatus: .connected,
+                isAppActive: true,
+                chat: ChatFeature.State(botID: "2", botName: "Coder")
+            )
+        ) {
+            AppFeature()
+        }
+
+        await store.send(.daemonEvent(.botMessages(botID: "2", messages: [request]))) {
+            $0.seenBotRequestIDs = [request.id]
+        }
+        await store.receive(\.chat) {
+            $0.chat?.messages = [ChatMessage.from(request)]
+        }
+        #expect(store.state.unreadCounts.isEmpty)
+    }
+
+    @Test("items already loaded from history are not unread when the daemon sends them again")
+    func historyItemsCountAsSeen() async {
+        let request = botRequestItem()
+        let store = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                selectedBotID: "2",
+                daemonStatus: .connected,
+                chat: ChatFeature.State(botID: "2", botName: "Coder")
+            )
+        ) {
+            AppFeature()
+        }
+
+        // Opening a chat loads its history, which already holds the request it shows.
+        await store.send(.chat(.historyLoaded(botID: "2", messages: [request]))) {
+            $0.seenBotRequestIDs = [request.id]
+            $0.chat?.isHistoryLoading = false
+            $0.chat?.messages = [ChatMessage.from(request)]
+        }
+
+        // A catch-up then re-sends it — while another chat is open, so it would count if
+        // it looked new. It does not: it was already read.
+        await store.send(.botSelected("1")) { state in
+            state.selectedBotID = "1"
+            state.chat = ChatFeature.State(botID: "1", botName: "Helper")
+        }
+        await store.send(.daemonEvent(.botMessages(botID: "2", messages: [request], resync: true)))
+        #expect(store.state.unreadCounts.isEmpty)
+    }
+
+    // MARK: - Messaged row
+
+    @Test("a Messaged row opens the bot's chat, as a sidebar row or a notification does")
+    func messagedRowOpensBotChat() async {
+        let store = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                selectedBotID: "1",
+                daemonStatus: .connected,
+                chat: ChatFeature.State(botID: "1", botName: "Helper")
+            )
+        ) {
+            AppFeature()
+        }
+
+        await store.send(.chat(.delegate(.botChatRequested(botID: "2"))))
+        await store.receive(\.botSelected) {
+            $0.selectedBotID = "2"
+            $0.chat = ChatFeature.State(botID: "2", botName: "Coder")
+        }
+    }
+
+    @Test("a Messaged row naming a bot that is gone changes nothing")
+    func messagedRowForDeletedBotIsInert() async {
+        let store = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                selectedBotID: "1",
+                daemonStatus: .connected,
+                chat: ChatFeature.State(botID: "1", botName: "Helper")
+            )
+        ) {
+            AppFeature()
+        }
+
+        // Exhaustive: there is no chat behind a deleted bot, so nothing is selected.
+        await store.send(.chat(.delegate(.botChatRequested(botID: "gone"))))
+        #expect(store.state.selectedBotID == "1")
+    }
+
+    @Test("a sent item marks neither unread nor a notification")
+    func sentItemIsQuiet() async {
+        let notifPosted = LockIsolated(false)
+        let sent = Message(
+            id: "exchange-6-sent",
+            role: "bot",
+            text: "What changed in the deploy?",
+            createdAt: Date(timeIntervalSince1970: 1_700_000_040),
+            botMessage: BotMessage(
+                exchangeID: "6",
+                kind: .sent,
+                botID: "3",
+                botName: "Release Bot",
+                entryID: "103"
+            )
+        )
+
+        let store = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                selectedBotID: "1", // Bot "2" is not on screen, and the app is inactive.
+                daemonStatus: .connected,
+                isAppActive: false,
+                chat: ChatFeature.State(botID: "1", botName: "Helper")
+            )
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.notificationsClient.post = { _, _, _, _ in notifPosted.setValue(true) }
+        }
+
+        // A send is this chat's own doing, not something that arrived for its attention:
+        // only a request marks its chat unread (and never notifies).
+        await store.send(.daemonEvent(.botMessages(botID: "2", messages: [sent])))
+        #expect(store.state.unreadCounts.isEmpty)
+        #expect(store.state.seenBotRequestIDs.isEmpty)
+
+        await store.finish()
+        #expect(!notifPosted.value)
     }
 
     // MARK: - App activity & unread
@@ -1052,5 +1493,314 @@ struct AppFeatureTests {
         }
         await open.finish()
         #expect(opened.value.map(\.absoluteString) == ["https://example.com/a"])
+    }
+    // MARK: - Bot details sheet
+
+    private func chatState(composerText: String = "") -> ChatFeature.State {
+        var chat = ChatFeature.State(botID: "1", botName: "Helper")
+        chat.composerText = composerText
+        return chat
+    }
+
+    /// Bot 2's chat with something already typed, for the wrong-bot pre-fill case.
+    private var typedChatState: ChatFeature.State {
+        var chat = ChatFeature.State(botID: "2", botName: "Coder")
+        chat.composerText = "typed"
+        return chat
+    }
+
+    @Test("tapping the bot name in the chat header opens the details sheet")
+    func botDetailsOpenedFromChatHeader() async {
+        let store = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                selectedBotID: "1",
+                daemonStatus: .connected,
+                chat: chatState(composerText: "draft")
+            )
+        ) {
+            AppFeature()
+        }
+
+        await store.send(.chat(.delegate(.botDetailsRequested))) {
+            // The composer draft comes along so a pre-fill can ask before replacing it.
+            $0.botDetails = BotDetailsFeature.State(botID: "1", botName: "Helper", draftText: "draft")
+        }
+    }
+
+    @Test("a pre-fill closes the sheet, fills the composer and focuses it without sending")
+    func prefillFillsComposer() async {
+        let sent = LockIsolated(false)
+        let store = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                selectedBotID: "1",
+                daemonStatus: .connected,
+                chat: chatState(),
+                botDetails: BotDetailsFeature.State(botID: "1", botName: "Helper")
+            )
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.daemonClient.botsSend = { _, _, _ in
+                sent.setValue(true)
+                return true
+            }
+        }
+
+        await store.send(.botDetails(.presented(.delegate(.prefillComposer("Set up a routine to "))))) {
+            $0.botDetails = nil
+            $0.chat?.composerText = "Set up a routine to "
+        }
+        await store.receive(\.chat) {
+            $0.chat?.focus = .composer
+        }
+        await store.finish()
+
+        #expect(!sent.value, "a pre-fill never sends")
+    }
+
+    @Test("a tapped notification that switches bots closes the open details sheet")
+    func botSwitchDismissesDetailsSheet() async {
+        let store = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                selectedBotID: "1",
+                daemonStatus: .connected,
+                chat: chatState(),
+                botDetails: BotDetailsFeature.State(botID: "1", botName: "Helper")
+            )
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.appWindowClient.openMain = {}
+        }
+
+        // The notification selects bot 2: its chat replaces bot 1's, and bot 1's
+        // routines sheet goes with it, so Add/Edit cannot pre-fill the wrong bot.
+        await store.send(.notificationTapped(botID: "2"))
+        await store.receive(\.botSelected) {
+            $0.selectedBotID = "2"
+            $0.botDetails = nil
+            $0.chat = ChatFeature.State(botID: "2", botName: "Coder")
+        }
+        await store.finish()
+    }
+
+    @Test("a pre-fill from a sheet opened for another bot is dropped")
+    func prefillForAnotherBotDropped() async {
+        let store = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                selectedBotID: "2",
+                daemonStatus: .connected,
+                // The sheet is still bot 1's, but the chat on screen is bot 2's.
+                chat: typedChatState,
+                botDetails: BotDetailsFeature.State(botID: "1", botName: "Helper")
+            )
+        ) {
+            AppFeature()
+        }
+
+        await store.send(.botDetails(.presented(.delegate(.prefillComposer("Edit your routine \"Standup\": "))))) {
+            $0.botDetails = nil
+        }
+        // Nothing reached bot 2's composer, and no focus request was made.
+        #expect(store.state.chat?.composerText == "typed")
+    }
+
+    @Test("closing the details sheet hands focus back to the chat")
+    func botDetailsSheetDismissedRefocusesChat() async {
+        let store = TestStore(
+            initialState: AppFeature.State(
+                selectedBotID: "1",
+                chat: chatState()
+            )
+        ) {
+            AppFeature()
+        }
+
+        await store.send(.botDetailsSheetDismissed)
+        await store.receive(\.chat) {
+            $0.chat?.focus = .composer
+        }
+    }
+
+    @Test("routines.changed refetches the open details sheet for that bot")
+    func routinesChangedRefetchesOpenSheet() async {
+        let listed = LockIsolated<[String]>([])
+        let store = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                selectedBotID: "1",
+                daemonStatus: .connected,
+                chat: chatState(),
+                botDetails: BotDetailsFeature.State(botID: "1", botName: "Helper")
+            )
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.daemonClient.routinesList = { botID in
+                listed.withValue { $0.append(botID) }
+                return []
+            }
+        }
+
+        await store.send(.daemonEvent(.routinesChanged(botID: "1", revision: 7)))
+        await store.receive(\.botDetails.presented.routinesChanged) {
+            $0.botDetails?.revision = 7
+            $0.botDetails?.isLoading = true
+            $0.botDetails?.loadToken = 1
+        }
+        await store.receive(\.botDetails.presented._loaded) {
+            $0.botDetails?.isLoading = false
+        }
+        await store.finish()
+
+        #expect(listed.value == ["1"])
+    }
+
+    @Test("memory.changed refetches the open details sheet's memory for that bot")
+    func memoryChangedRefetchesOpenSheet() async {
+        let listed = LockIsolated<[String]>([])
+        let store = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                selectedBotID: "1",
+                daemonStatus: .connected,
+                chat: chatState(),
+                botDetails: BotDetailsFeature.State(botID: "1", botName: "Helper")
+            )
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.daemonClient.memoryList = { botID in
+                listed.withValue { $0.append(botID) }
+                return MemoryListResult(entries: [], aboutYou: AboutYou(), revision: 0, aboutYouRevision: 0)
+            }
+        }
+
+        await store.send(.daemonEvent(.memoryChanged(botID: "1", revision: 7)))
+        // The sheet's memory load is its own effect; assert the settled state.
+        store.exhaustivity = .off
+        await store.finish()
+        await store.skipReceivedActions()
+        store.assert {
+            $0.botDetails?.memory.revision == 7
+            $0.botDetails?.memory.loadToken == 1
+            $0.botDetails?.memory.isLoading == false
+        }
+
+        #expect(listed.value == ["1"])
+    }
+
+    @Test("memory.changed for another bot leaves the open sheet alone")
+    func memoryChangedForOtherBotIgnored() async {
+        let store = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                selectedBotID: "1",
+                daemonStatus: .connected,
+                chat: chatState(),
+                botDetails: BotDetailsFeature.State(botID: "1", botName: "Helper")
+            )
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.daemonClient.memoryList = { _ in
+                Issue.record("another bot's memory change must not refetch this sheet")
+                return MemoryListResult(entries: [], aboutYou: AboutYou(), revision: 0, aboutYouRevision: 0)
+            }
+        }
+
+        await store.send(.daemonEvent(.memoryChanged(botID: "2", revision: 7)))  // no state change
+    }
+
+    @Test("aboutYou.changed refetches the open details sheet")
+    func aboutYouChangedRefetchesOpenSheet() async {
+        let shared = AboutYou(name: "Diego")
+        let store = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                selectedBotID: "1",
+                daemonStatus: .connected,
+                chat: chatState(),
+                botDetails: BotDetailsFeature.State(botID: "1", botName: "Helper")
+            )
+        ) {
+            AppFeature()
+        } withDependencies: { [shared] in
+            $0.daemonClient.memoryList = { _ in
+                MemoryListResult(entries: [], aboutYou: shared, revision: 0, aboutYouRevision: 3)
+            }
+        }
+
+        await store.send(.daemonEvent(.aboutYouChanged(revision: 3)))
+        store.exhaustivity = .off
+        await store.finish()
+        await store.skipReceivedActions()
+        store.assert {
+            $0.botDetails?.memory.aboutYouRevision == 3
+            $0.botDetails?.memory.loadToken == 1
+            $0.botDetails?.memory.aboutYou == shared
+        }
+    }
+
+    @Test("routines.changed for another bot is ignored")
+    func routinesChangedForOtherBotIgnored() async {
+        let store = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                selectedBotID: "1",
+                daemonStatus: .connected,
+                chat: chatState(),
+                botDetails: BotDetailsFeature.State(botID: "1", botName: "Helper")
+            )
+        ) {
+            AppFeature()
+        }
+
+        await store.send(.daemonEvent(.routinesChanged(botID: "2", revision: 7)))  // no state change
+    }
+
+    @Test("a reconnect refetches the open details sheet")
+    func reconnectRefetchesOpenSheet() async {
+        let listed = LockIsolated(0)
+        let store = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                selectedBotID: "1",
+                daemonStatus: .restarting(attempt: 1),
+                botDetails: BotDetailsFeature.State(botID: "1", botName: "Helper")
+            )
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.daemonClient.hello = { stubHello }
+            $0.daemonClient.botsList = { stubBots }
+            $0.daemonClient.routinesList = { _ in
+                listed.withValue { $0 += 1 }
+                return []
+            }
+            $0.daemonClient.memoryList = { _ in
+                MemoryListResult(entries: [], aboutYou: AboutYou(), revision: 0, aboutYouRevision: 0)
+            }
+        }
+
+        await store.send(.daemonEvent(.connectionChanged(.reconnected))) {
+            $0.daemonStatus = .connected
+            $0.botActivities = [:]
+        }
+
+        // hello, bots.list and the routines refetch are independent effects: assert the
+        // settled state rather than their completion order.
+        store.exhaustivity = .off
+        await store.finish()
+        await store.skipReceivedActions()
+        store.assert {
+            $0.botDetails?.isLoading == false
+            $0.botDetails?.loadToken == 1
+        }
+        #expect(listed.value == 1)
     }
 }

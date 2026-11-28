@@ -573,7 +573,22 @@ describe("bots.send auth pre-check", () => {
         ctx,
       );
       const events: ProtocolEvent[] = [];
-      const core = new DaemonCore(harness, models, (ev) => events.push(ev), ctx, store);
+      const core = new DaemonCore(
+        harness,
+        models,
+        (ev) => events.push(ev),
+        ctx,
+        store,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        false /* createPrimaryBot */,
+      );
       await core.start();
 
       // Create a bot on faux provider (which always has auth), then override provider
@@ -868,9 +883,9 @@ describe("re-review (c)  notify and prompt emit nothing for a cancelled/removed 
   });
 });
 
-// ─── nb-r5wv: shutdown cancels in-flight logins (unit tests) ─────────────────
+// ─── shutdown cancels in-flight logins (unit tests) ─────────────────
 
-describe("nb-r5wv  AuthManager.cancelAll cancels active sessions silently", () => {
+describe("AuthManager.cancelAll cancels active sessions silently", () => {
   it("cancelAll aborts the session signal so waiters see abort", async () => {
     const events: ProtocolEvent[] = [];
     let capturedSignal: AbortSignal | undefined;

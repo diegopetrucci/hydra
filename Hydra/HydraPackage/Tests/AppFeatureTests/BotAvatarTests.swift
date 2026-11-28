@@ -1,5 +1,6 @@
-import AppFeature
+@testable import AppFeature
 import Foundation
+import SwiftUI
 import Testing
 
 @Suite struct BotAvatarTests {
@@ -33,6 +34,14 @@ import Testing
 
     @Test func paletteHasExpectedCount() {
         #expect(botAvatarPaletteRGB.count == botAvatarPaletteCount)
+    }
+
+    @Test func colorUsesPaletteEntryForKnownID() {
+        // "a" hashes to index 0, so it takes the first palette entry.
+        let first = botAvatarPaletteRGB[0]
+        #expect(
+            botAvatarColor(for: "a") == Color(red: first.red, green: first.green, blue: first.blue)
+        )
     }
 
     @Test func paletteHasAtLeast4Point5ContrastWithWhite() {

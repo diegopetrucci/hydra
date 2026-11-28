@@ -1,5 +1,5 @@
 /**
- * ci-watch.test.ts – tests for the watch_ci / stop_watching_ci extension (nb-t5f3).
+ * ci-watch.test.ts – tests for the watch_ci / stop_watching_ci extension.
  *
  * Faux provider + MemoryStorage + injected fake runGh. No network, no real gh.
  *
@@ -31,7 +31,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import type { FauxProviderHandle, FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import type { TranscriptContext } from "@earendil-works/pi-ai";
-import { createTestModels } from "../src/models.js";
+import { TEST_BOT_MODEL, createTestModels } from "../src/models.js";
 import { DaemonCore } from "../src/daemon-core.js";
 import {
   CI_MARKER,
@@ -239,6 +239,11 @@ async function makeFixture(
     [...CI_TOOL_NAMES],
     undefined,
     false,
+    undefined,
+    undefined,
+    TEST_BOT_MODEL,
+    undefined, // memory
+    false, // createPrimaryBot
   );
   await core.start();
   _open.push({ core, harness });
@@ -598,7 +603,7 @@ describe("watch_ci consent-first backstop", () => {
       f.events.filter((e) => e.type === "event" && e.event === "message.completed").length;
 
     // (b) a marker input must not start a watch.
-    await say(f, "[Hydra check-in] watch");
+    await say(f, "[Hydra routine] watch");
     await waitFor(async () => (await toolResults(f)).length >= 1);
     const refused = (await toolResults(f))[0]!;
     expect(refused.isError).toBe(true);
@@ -614,7 +619,7 @@ describe("watch_ci consent-first backstop", () => {
     await waitFor(() => completed() >= 2);
 
     // (d) stop_watching_ci is still allowed after a marker input.
-    await say(f, "[Hydra check-in] stop");
+    await say(f, "[Hydra routine] stop");
     await waitFor(async () => Object.keys((await readDoc(f))?.watches ?? {}).length === 0);
   }, 90_000);
 });
@@ -651,7 +656,7 @@ describe("(h) gh failures", () => {
   }, 90_000);
 });
 
-// ─── include_logs (nb-454v) ───────────────────────────────────────────────────
+// ─── include_logs ───────────────────────────────────────────────────
 
 const jobUrl = (repo: string, run: string, job: string) =>
   `https://github.com/${repo}/actions/runs/${run}/job/${job}`;
