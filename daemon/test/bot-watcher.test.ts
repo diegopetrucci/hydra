@@ -215,12 +215,13 @@ describe("bot.error background marker", () => {
 
 // ─── Turn origin ─────────────────────────────────────────────────────────────
 
-/** Every `message.completed` the watcher emitted, with the origin it carried. */
+/** The origin carried by the latest `message.completed` the watcher emitted. */
 function completedOrigin(emitted: ProtocolEvent[]): unknown {
-  const completed = emitted.find(
+  const completed = emitted.filter(
     (event): event is MessageCompletedEvent => event.event === "message.completed",
   );
-  return completed?.origin;
+  expect(completed.length).toBeGreaterThan(0);
+  return completed[completed.length - 1]?.origin;
 }
 
 /** A full assistant turn: the partial, its committed entry, and the reply. */

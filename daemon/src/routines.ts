@@ -151,6 +151,9 @@ export * from "./routines-model.js";
 // ─── Small helpers ────────────────────────────────────────────────────────────
 
 /** Deep copy of a document value (plain JSON; a draft is a proxy, not cloneable). */
+/** Failed queued-run sweeps retried in a row before waiting for the next admission. */
+const MAX_SWEEP_RETRIES = 5;
+
 function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
@@ -240,6 +243,23 @@ function settleOutstanding(
   run.status = "missed";
   run.reason = reason;
   run.finishedAt = now;
+}
+
+/**
+ * After a missed slot: finish a one-off, or sleep to the next occurrence after
+ * `now`.  The next phase of the runner.
+ */
+function advancePastMissedSlot(routine: RoutineRecord, now: number): PhaseNext {
+  const next = routine.rule.kind === "once" ? null : nextOccurrence(routine.rule, now);
+  if (next === null) {
+    routine.done = true;
+    routine.active = false;
+    routine.nextAt = 0;
+    routine.taskId = 0;
+    return { status: "terminal", outcome: { status: "completed", result: undefined } };
+  }
+  routine.nextAt = next;
+  return { status: "running", checkpoint: { phase: "sleep", nextAt: next } };
 }
 
 /**
@@ -352,10 +372,11 @@ function findByRequestId(
 }
 
 /** Report a pi-durable submission status in the vocabulary Run Now speaks. */
-function dispatchStatus(status: string): RoutineRunNowStatus {
-  if (status === "queued") return "queued";
-  if (status === "placed") return "running";
-  if (status === "done") return "done";
+function dispatchStatus(record: SubmissionRecord): RoutineRunNowStatus {
+  if (record.status === "queued") return "queued";
+  if (record.status === "placed") return "running";
+  // A settled input that reached the transcript ran, even if the model failed.
+  if (record.status === "done" || wasPlaced(record)) return "done";
   return "missed";
 }
 
@@ -456,6 +477,8 @@ export class RoutineService {
   readonly #queues = new Map<string, Promise<unknown>>();
   /** Non-durable queued-expiry timers, one per bot. */
   readonly #timers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Consecutive failed sweeps per bot, for the bounded retry. */
+  readonly #sweepFailures = new Map<string, number>();
   /** Set by `stop()`: the service must never arm another sweep. */
   #stopped = false;
   /**
@@ -620,6 +643,11 @@ export class RoutineService {
         const routine = doc.routines[routineId];
         if (!routine || routine.deleting) return { kind: "missing" };
         if (routine.done || !routine.active) {
+          // A retry after a withdrawal failed finishes the recorded cancellation
+          // (and only it); with none pending, pausing again is a no-op.
+          if (routine.cancelling) {
+            return { kind: "changed", taskId: 0, cancellation: clone(routine.cancelling) };
+          }
           return { kind: "unchanged", record: clone(routine) };
         }
 
@@ -647,6 +675,7 @@ export class RoutineService {
       let record: RoutineRecord | undefined;
       let missing = false;
       let finished = false;
+      let expired = false;
 
       await this.#commit(convId, async (tx, doc) => {
         const routine = doc.routines[routineId];
@@ -673,6 +702,7 @@ export class RoutineService {
           routine.nextAt = 0;
           routine.taskId = 0;
           record = clone(routine);
+          expired = true;
           return;
         }
         routine.active = true;
@@ -687,9 +717,13 @@ export class RoutineService {
       });
 
       if (missing) return failure("not_found", `Routine '${routineId}' not found.`);
-      if (finished) {
-        return failure("done", `Routine '${routineId}' has already run and stays done.`);
+      if (expired) {
+        return failure(
+          "done",
+          `Routine '${routineId}' passed its time while paused, so it will not run and stays done.`,
+        );
       }
+      if (finished) return failure("done", `Routine '${routineId}' is done and cannot resume.`);
       return { ok: true, value: record! };
     });
   }
@@ -776,8 +810,14 @@ export class RoutineService {
         routine.taskId = 0;
 
         if (routine.active) {
-          const firstAt =
-            !reruled && routine.nextAt > now ? routine.nextAt : nextOccurrence(routine.rule, now);
+          // A rename keeps the next slot, even an overdue one the old runner never
+          // decided (the new runner's wake judges it); a slot the old runner
+          // already recorded a run for, or a new rule, replans from now.
+          const keepSlot =
+            !reruled &&
+            routine.nextAt > 0 &&
+            (routine.nextAt > now || !routine.runs.some((r) => r.id === `s-${routine.nextAt}`));
+          const firstAt = keepSlot ? routine.nextAt : nextOccurrence(routine.rule, now);
           if (firstAt === null) {
             routine.done = true;
             routine.active = false;
@@ -821,7 +861,12 @@ export class RoutineService {
     return this.#serial(convId, async () => {
       const fence = await this.#commit(convId, (_tx, doc): CancellingFence => {
         const routine = doc.routines[routineId];
-        if (!routine || routine.deleting) return { kind: "missing" };
+        if (!routine) return { kind: "missing" };
+        if (routine.deleting) {
+          // A retry after a withdrawal failed: resume the fenced delete.
+          const pending = routine.cancelling ? clone(routine.cancelling) : null;
+          return { kind: "changed", taskId: 0, cancellation: pending };
+        }
 
         const taskId = routine.taskId;
         routine.active = false;
@@ -879,6 +924,7 @@ export class RoutineService {
       if (reserved.kind === "replay") {
         // A retry of the same client run id: nothing new is admitted.
         const status = await this.#reportedStatus(convId, requestId, reserved.record);
+        await this.#armAfterAdmission(convId);
         return { ok: true, value: { runId, status } };
       }
 
@@ -900,14 +946,22 @@ export class RoutineService {
         throw error;
       }
 
-      const admitted = await submission.status(BACKGROUND_CONTEXT);
-      await this.#commit(convId, (_tx, doc) => {
-        const record = doc.routines[routineId]?.runs.find((candidate) => candidate.id === runId);
-        if (!record || record.submissionId !== 0) return;
-        record.submissionId = Number(submission.id);
-      });
-      await this.#armAfterAdmission(convId);
-      return { ok: true, value: { runId, status: dispatchStatus(admitted.status) } };
+      // The input is admitted: whatever the bookkeeping below does, the expiry
+      // sweep must be armed (a retry finds the input by its request id and
+      // never submits it again).
+      let admitted: SubmissionRecord;
+      try {
+        await this.#seams?.afterManualSubmit?.({ routineId, taskId: 0, runId, requestId });
+        admitted = await submission.status(BACKGROUND_CONTEXT);
+        await this.#commit(convId, (_tx, doc) => {
+          const record = doc.routines[routineId]?.runs.find((candidate) => candidate.id === runId);
+          if (!record || record.submissionId !== 0) return;
+          record.submissionId = Number(submission.id);
+        });
+      } finally {
+        await this.#armAfterAdmission(convId);
+      }
+      return { ok: true, value: { runId, status: dispatchStatus(admitted) } };
     });
   }
 
@@ -933,14 +987,15 @@ export class RoutineService {
           result: failure("not_found", `Routine '${routineId}' not found.`),
         };
       }
+      // A known client run id replays even after the routine is done.
+      const existing = routine.runs.find((run) => run.id === runId);
+      if (existing) return { kind: "replay", record: clone(existing) };
       if (routine.done) {
         return {
           kind: "denied",
           result: failure("done", `Routine '${routineId}' has already run and stays done.`),
         };
       }
-      const existing = routine.runs.find((run) => run.id === runId);
-      if (existing) return { kind: "replay", record: clone(existing) };
       // One outstanding run per routine, across both triggers.
       if (await this.#occupied(tx, convId, routine)) {
         return {
@@ -1089,7 +1144,6 @@ export class RoutineService {
 
       // 2. Expiry, for an input that is still waiting for the chat.
       const current = await this.#harness!.snapshot(RoutinesDoc, convId, BACKGROUND_CONTEXT);
-      const deadlines: number[] = [];
 
       for (const routine of Object.values(current?.routines ?? {})) {
         const outstanding = outstandingOf(routine);
@@ -1111,10 +1165,7 @@ export class RoutineService {
           );
           continue;
         }
-        if (outstanding.expiresAt > now) {
-          deadlines.push(outstanding.expiresAt);
-          continue;
-        }
+        if (outstanding.expiresAt > now) continue;
         const withdrawn = await this.#harness!.abortSubmission(
           submission.id,
           BACKGROUND_CONTEXT,
@@ -1134,7 +1185,12 @@ export class RoutineService {
         );
       }
 
-      this.#armQueuedExpiry(convId, deadlines.length > 0 ? Math.min(...deadlines) : null);
+      // Re-derive from the document as it is now, not from what this sweep read:
+      // an admission that landed meanwhile armed its own deadline, and a stale
+      // list would cancel it.  A failure here must surface: the firing timer is
+      // already gone, so the sweep's bounded retry is the only thing left to
+      // re-arm the deadlines.
+      await this.#armFromDocument(convId);
     });
   }
 
@@ -1199,24 +1255,7 @@ export class RoutineService {
           this.#maxRuns,
         );
         routine.updatedAt = now;
-
-        if (routine.rule.kind === "once") {
-          routine.done = true;
-          routine.active = false;
-          routine.nextAt = 0;
-          routine.taskId = 0;
-          return { status: "terminal", outcome: { status: "completed", result: undefined } };
-        }
-        const next = nextOccurrence(routine.rule, now);
-        if (next === null) {
-          routine.done = true;
-          routine.active = false;
-          routine.nextAt = 0;
-          routine.taskId = 0;
-          return { status: "terminal", outcome: { status: "completed", result: undefined } };
-        }
-        routine.nextAt = next;
-        return { status: "running", checkpoint: { phase: "sleep", nextAt: next } };
+        return advancePastMissedSlot(routine, now);
       }
 
       const runId = `s-${scheduledAt}`;
@@ -1243,8 +1282,12 @@ export class RoutineService {
         trigger: "scheduled",
         scheduledAt,
         // A scheduled run expires from its due time, not from a late wake: the
-        // 60-minute window belongs to the occurrence.
-        expiresAt: scheduledAt + this.#graceMs,
+        // 60-minute window belongs to the occurrence, and it ends at the next
+        // slot if that comes first.
+        expiresAt: Math.min(
+          scheduledAt + this.#graceMs,
+          nextOccurrence(routine.rule, scheduledAt) ?? Infinity,
+        ),
         revision: routine.revision,
       };
       routine.updatedAt = now;
@@ -1298,6 +1341,28 @@ export class RoutineService {
         outcome: { status: "aborted", reason },
       }));
       return;
+    }
+
+    // A replayed payload that was never admitted is only good inside its window:
+    // an expired slot is recorded missed, never run late as backlog.  A request
+    // that already exists keeps its outcome, so it falls through to the replay.
+    const live = doc?.routines[input.routineId];
+    if (live && (await this.#submissionByRequest(convId, payload.requestId)) === undefined) {
+      const decision = decideWake(live.rule, payload.scheduledAt, rt.now(), this.#graceMs);
+      if (decision.kind === "missed") {
+        await this.#phaseCommit(convId, rt, ctx, async (_tx, committed) => {
+          const routine = committed.routines[input.routineId];
+          const stale = staleReason(routine, Number(rt.taskId), payload.revision);
+          if (stale !== undefined || !routine) {
+            return { status: "terminal", outcome: { status: "aborted", reason: stale } };
+          }
+          const now = rt.now();
+          settleOutstanding(routine, payload, decision.reason, now);
+          routine.updatedAt = now;
+          return advancePastMissedSlot(routine, now);
+        });
+        return;
+      }
     }
 
     const conv = await rt.conversation(convId, ctx);
@@ -1699,7 +1764,7 @@ export class RoutineService {
     recorded: RoutineRunRecord,
   ): Promise<RoutineRunNowStatus> {
     const submission = await this.#submissionByRequest(convId, requestId);
-    if (submission) return dispatchStatus(submission.status);
+    if (submission) return dispatchStatus(submission);
     // Reserved but never admitted: only recovery can leave that behind, and it
     // settles the run as missed.
     return recorded.status === "missed" ? "missed" : "queued";
@@ -1708,13 +1773,7 @@ export class RoutineService {
   /** Arm the sweep after an admission: a busy chat leaves its input queued. */
   async #armAfterAdmission(convId: ConversationId): Promise<void> {
     try {
-      const doc = await this.#harness!.snapshot(RoutinesDoc, convId, BACKGROUND_CONTEXT);
-      const deadlines: number[] = [];
-      for (const routine of Object.values(doc?.routines ?? {})) {
-        const outstanding = outstandingOf(routine);
-        if (outstanding) deadlines.push(outstanding.expiresAt);
-      }
-      this.#armQueuedExpiry(convId, deadlines.length > 0 ? Math.min(...deadlines) : null);
+      await this.#armFromDocument(convId);
     } catch (error) {
       // The run is already recorded and admitted; the next sweep or the
       // startup pass picks the expiry up, so never fail the task here.
@@ -1722,7 +1781,21 @@ export class RoutineService {
         `[hydra-daemon] routines: arming the queued-run sweep failed for bot ` +
           `${String(convId)} (${describeError(error)})\n`,
       );
+      // With no timer left nothing would ever retry: a fallback sweep re-reads
+      // and re-arms through the bounded retry.  A valid timer is left alone.
+      if (!this.#timers.has(String(convId))) this.#armQueuedExpiry(convId, 0);
     }
+  }
+
+  /** Arm the sweep for the earliest deadline in the document; throws if it cannot be read. */
+  async #armFromDocument(convId: ConversationId): Promise<void> {
+    const doc = await this.#harness!.snapshot(RoutinesDoc, convId, BACKGROUND_CONTEXT);
+    const deadlines: number[] = [];
+    for (const routine of Object.values(doc?.routines ?? {})) {
+      const outstanding = outstandingOf(routine);
+      if (outstanding) deadlines.push(outstanding.expiresAt);
+    }
+    this.#armQueuedExpiry(convId, deadlines.length > 0 ? Math.min(...deadlines) : null);
   }
 
   /**
@@ -1746,12 +1819,23 @@ export class RoutineService {
       // A sweep that was already due when `stop()` ran must not read a closed
       // Session: nothing is left to expire once the daemon is shutting down.
       if (this.#stopped) return;
-      this.reconcile(convId).catch((error: unknown) => {
-        process.stderr.write(
-          `[hydra-daemon] routines: queued-run sweep failed for bot ${name} ` +
-            `(${describeError(error)})\n`,
-        );
-      });
+      this.reconcile(convId).then(
+        () => this.#sweepFailures.delete(name),
+        (error: unknown) => {
+          process.stderr.write(
+            `[hydra-daemon] routines: queued-run sweep failed for bot ${name} ` +
+              `(${describeError(error)})\n`,
+          );
+          // The timer is gone and nothing else would re-arm it: retry, bounded.
+          const failures = (this.#sweepFailures.get(name) ?? 0) + 1;
+          this.#sweepFailures.set(name, failures);
+          if (failures > MAX_SWEEP_RETRIES) {
+            this.#sweepFailures.delete(name);
+            return;
+          }
+          if (!this.#stopped && !this.#timers.has(name)) this.#armQueuedExpiry(convId, 0);
+        },
+      );
     }, delay);
     // Never hold the process open for a queued-run sweep.
     timer.unref();

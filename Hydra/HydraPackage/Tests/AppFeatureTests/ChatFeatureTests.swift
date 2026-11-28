@@ -1308,6 +1308,178 @@ struct ChatFeatureTests {
         #expect(store.state.messages.ids == ["exchange-4-status", "exchange-4-reply", "14"])
     }
 
+    @Test("an anchored item arriving after an equal-time standalone item lands before it")
+    func anchoredItemPrecedesEqualTimeStandaloneItem() async {
+        let tie = Date(timeIntervalSince1970: 1_700_000_020)
+        let reply = botItem(
+            id: "exchange-4-reply",
+            kind: .reply,
+            text: "Green.",
+            botName: "Bob",
+            entryID: nil,
+            at: tie
+        )
+        let status = botItem(
+            id: "exchange-4-status",
+            kind: .status,
+            text: "Bob replied, but the reply couldn't be passed on.",
+            botName: "Bob",
+            entryID: "13",
+            at: tie
+        )
+        let later = Message(id: "14", role: "assistant", text: "Noted.", createdAt: tie.addingTimeInterval(10))
+
+        var initialState = ChatFeature.State(botID: "1", botName: "Helper")
+        initialState.isHistoryLoading = false
+        initialState.messages = [ChatMessage.from(reply), ChatMessage.from(later)]
+
+        let store = TestStore(initialState: initialState) {
+            ChatFeature()
+        }
+
+        await store.send(.botMessagesReceived(messages: [status])) {
+            $0.messages.insert(ChatMessage.from(status), at: 0)
+        }
+        // The order daemon history gives on reload.
+        #expect(store.state.messages.ids == ["exchange-4-status", "exchange-4-reply", "14"])
+    }
+
+    @Test("an arriving item lands below an optimistic user bubble not yet in the transcript")
+    func anchoredItemStaysBelowOptimisticUserTurns() async {
+        let first = ChatMessage.optimistic(clientMessageID: "uuid-1", text: "Ask Bob", now: fixedDate)
+        let sent = botItem(
+            id: "exchange-5-sent",
+            kind: .sent,
+            text: "What changed?",
+            botName: "Bob",
+            exchangeID: "5",
+            entryID: "11",
+            at: fixedDate
+        )
+        let reply = botItem(
+            id: "exchange-5-reply",
+            kind: .reply,
+            text: "Green.",
+            botName: "Bob",
+            exchangeID: "5",
+            entryID: "11",
+            at: fixedDate
+        )
+
+        var initialState = ChatFeature.State(botID: "1", botName: "Helper")
+        initialState.isHistoryLoading = false
+        initialState.messages = [first]
+
+        let store = TestStore(initialState: initialState) {
+            ChatFeature()
+        }
+
+        await store.send(.botMessagesReceived(messages: [sent])) {
+            $0.messages.append(ChatMessage.from(sent))
+        }
+        await store.send(.botMessagesReceived(messages: [reply])) {
+            $0.messages.insert(ChatMessage.from(reply), at: 1)
+        }
+        #expect(store.state.messages.ids == ["uuid-1", "exchange-5-reply", "exchange-5-sent"])
+    }
+
+    @Test("a send row of a streaming reply stays above a turn sent after that reply")
+    func sentItemOfStreamingReplyStaysAboveLaterOptimisticTurn() async {
+        let user1 = Message(id: "10", role: "user", text: "Ask Bob", createdAt: fixedDate)
+        let streaming = ChatMessage.streaming(streamingID: "msg-live", now: fixedDate)
+        let user2 = ChatMessage.optimistic(clientMessageID: "uuid-2", text: "And again", now: fixedDate)
+        let sent = botItem(
+            id: "exchange-5-sent",
+            kind: .sent,
+            text: "What changed?",
+            botName: "Bob",
+            exchangeID: "5",
+            entryID: "11",
+            at: fixedDate
+        )
+
+        var initialState = ChatFeature.State(botID: "1", botName: "Helper")
+        initialState.isHistoryLoading = false
+        initialState.messages = [ChatMessage.from(user1), streaming, user2]
+
+        let store = TestStore(initialState: initialState) {
+            ChatFeature()
+        }
+
+        await store.send(.botMessagesReceived(messages: [sent])) {
+            $0.messages.insert(ChatMessage.from(sent), at: 2)
+        }
+        #expect(store.state.messages.ids == ["10", "msg-live", "exchange-5-sent", "uuid-2"])
+    }
+
+    @Test("a late send row of a completed reply stays above a turn sent after that reply")
+    func lateSentItemOfCompletedReplyStaysAboveLaterOptimisticTurn() async {
+        let user1 = Message(id: "10", role: "user", text: "Ask Bob", createdAt: fixedDate)
+        let reply = Message(id: "11", role: "assistant", text: "Asking.", createdAt: fixedDate)
+        let user2 = ChatMessage.optimistic(clientMessageID: "uuid-2", text: "And again", now: fixedDate)
+        let sent = botItem(
+            id: "exchange-5-sent",
+            kind: .sent,
+            text: "What changed?",
+            botName: "Bob",
+            exchangeID: "5",
+            entryID: "11",
+            at: fixedDate
+        )
+
+        var initialState = ChatFeature.State(botID: "1", botName: "Helper")
+        initialState.isHistoryLoading = false
+        initialState.messages = [ChatMessage.from(user1), ChatMessage.from(reply), user2]
+
+        let store = TestStore(initialState: initialState) {
+            ChatFeature()
+        }
+
+        await store.send(.botMessagesReceived(messages: [sent])) {
+            $0.messages.insert(ChatMessage.from(sent), at: 2)
+        }
+        #expect(store.state.messages.ids == ["10", "11", "exchange-5-sent", "uuid-2"])
+    }
+
+    @Test("an equal-time standalone item never pulls an anchored item above an older entry")
+    func anchoredItemStaysBelowOlderEntryDespiteTimeTie() async {
+        let standalone = botItem(
+            id: "exchange-4-reply",
+            kind: .reply,
+            text: "Green.",
+            botName: "Bob",
+            entryID: nil,
+            at: Date(timeIntervalSince1970: 1_700_000_020)
+        )
+        let older = Message(
+            id: "10",
+            role: "user",
+            text: "Ask Bob",
+            createdAt: Date(timeIntervalSince1970: 1_700_000_030)
+        )
+        let status = botItem(
+            id: "exchange-5-status",
+            kind: .status,
+            text: "Bob had nothing to add.",
+            botName: "Bob",
+            entryID: "11",
+            at: Date(timeIntervalSince1970: 1_700_000_020)
+        )
+
+        var initialState = ChatFeature.State(botID: "1", botName: "Helper")
+        initialState.isHistoryLoading = false
+        initialState.messages = [ChatMessage.from(standalone), ChatMessage.from(older)]
+
+        let store = TestStore(initialState: initialState) {
+            ChatFeature()
+        }
+
+        await store.send(.botMessagesReceived(messages: [status])) {
+            $0.messages.append(ChatMessage.from(status))
+        }
+        #expect(store.state.messages.ids == ["exchange-4-reply", "10", "exchange-5-status"])
+    }
+
     @Test("an item anchored to an entry is placed by entry id, not by its time")
     func anchoredItemPlacedByEntryNotTime() async {
         // The delivery was placed before the answer it later draws, but the two inputs

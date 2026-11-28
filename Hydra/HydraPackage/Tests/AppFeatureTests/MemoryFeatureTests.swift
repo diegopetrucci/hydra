@@ -425,8 +425,10 @@ struct MemoryFeatureTests {
         }
         await store.send(.clearConfirmedButtonTapped) {
             $0.pendingClearField = nil
+            $0.clearingFields = [.name]
         }
         await store.receive(\._cleared) {
+            $0.clearingFields = []
             $0.aboutYou = AboutYou(role: "Engineer")
             $0.isLoading = true
             $0.loadToken = 1
@@ -445,6 +447,7 @@ struct MemoryFeatureTests {
         // The daemon's answer to Clear is held until the newer about-you value is on screen.
         let (gate, gateContinuation) = AsyncStream<Void>.makeStream()
         let newer = AboutYou(name: "Diego", role: "Engineer")
+        let listCalls = LockIsolated(0)
 
         let store = TestStore(
             initialState: state(
@@ -461,7 +464,11 @@ struct MemoryFeatureTests {
                 return true
             }
             $0.daemonClient.memoryList = { _ in
-                MemoryListResult(entries: [bullet], aboutYou: newer, revision: 0, aboutYouRevision: 4)
+                // The first load answers; the refetch after the late Clear fails.
+                if listCalls.withValue({ $0 += 1; return $0 }) > 1 {
+                    throw DaemonError(code: "other", message: "refetch failed")
+                }
+                return MemoryListResult(entries: [bullet], aboutYou: newer, revision: 0, aboutYouRevision: 4)
             }
         }
 
@@ -470,6 +477,7 @@ struct MemoryFeatureTests {
         }
         await store.send(.clearConfirmedButtonTapped) {
             $0.pendingClearField = nil
+            $0.clearingFields = [.name]
         }
         // A newer about-you value lands while the Clear is still in flight, and it wins for now.
         await store.send(.aboutYouChanged(revision: 4)) {
@@ -486,18 +494,63 @@ struct MemoryFeatureTests {
         gateContinuation.yield()
         gateContinuation.finish()
         await store.receive(\._cleared) {
-            $0.aboutYou = AboutYou(role: "Engineer")
-            $0.aboutYouActionError = nil
+            $0.clearingFields = []
             $0.isLoading = true
             $0.loadToken = 2
         }
-        await store.receive(\._loaded) {
+        await store.receive(\._loadFailed) {
             $0.isLoading = false
-            $0.aboutYou = newer
+            $0.loadErrorMessage = "refetch failed"
         }
         await store.finish()
 
-        #expect(store.state.aboutYou.name == "Diego", "the daemon's newer value stays on screen")
+        #expect(store.state.aboutYou.name == "Diego", "the newer value stays on screen even if the refetch fails")
+    }
+
+    @Test("a second Clear confirmation for a field already clearing is ignored")
+    func clearWhileClearingIgnored() async {
+        let (gate, gateContinuation) = AsyncStream<Void>.makeStream()
+        let calls = LockIsolated(0)
+
+        let store = TestStore(initialState: state([bullet], aboutYou: AboutYou(name: "Diego"))) {
+            MemoryFeature()
+        } withDependencies: { [bullet] in
+            $0.daemonClient.aboutYouClear = { _ in
+                calls.withValue { $0 += 1 }
+                var iterator = gate.makeAsyncIterator()
+                _ = await iterator.next()
+                return true
+            }
+            $0.daemonClient.memoryList = { _ in
+                MemoryListResult(entries: [bullet], aboutYou: AboutYou(), revision: 0, aboutYouRevision: 0)
+            }
+        }
+
+        await store.send(.clearButtonTapped(.name)) {
+            $0.pendingClearField = .name
+        }
+        await store.send(.clearConfirmedButtonTapped) {
+            $0.pendingClearField = nil
+            $0.clearingFields = [.name]
+        }
+        // The value is still on screen, but a second Clear must not start another call.
+        await store.send(.clearButtonTapped(.name))
+        await store.send(.clearConfirmedButtonTapped)
+
+        gateContinuation.yield()
+        gateContinuation.finish()
+        await store.receive(\._cleared) {
+            $0.clearingFields = []
+            $0.aboutYou = AboutYou()
+            $0.isLoading = true
+            $0.loadToken = 1
+        }
+        await store.receive(\._loaded) {
+            $0.isLoading = false
+        }
+        await store.finish()
+
+        #expect(calls.value == 1)
     }
 
     @Test("dismissing the Clear confirmation clears nothing")
@@ -536,8 +589,10 @@ struct MemoryFeatureTests {
         }
         await store.send(.clearConfirmedButtonTapped) {
             $0.pendingClearField = nil
+            $0.clearingFields = [.workingHours]
         }
         await store.receive(\._clearFailed) {
+            $0.clearingFields = []
             $0.aboutYouActionError = "Memory isn't available in this daemon."
         }
 

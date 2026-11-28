@@ -21,7 +21,13 @@ import type { FauxResponseFactory, FauxProviderHandle } from "@earendil-works/pi
 import type { TranscriptContext } from "@earendil-works/pi-ai";
 import { TEST_BOT_MODEL, createTestModels } from "../src/models.js";
 import { DaemonCore } from "../src/daemon-core.js";
-import { hydraExtension, HYDRA_PROMPT_TEXT, introPrompt } from "../src/system-prompt.js";
+import {
+  hydraExtension,
+  hydraPromptFor,
+  HYDRA_PROMPT_TEXT,
+  introPrompt,
+} from "../src/system-prompt.js";
+import { createBossmanExtension } from "../src/bossman.js";
 import {
   BOT_MESSAGE_MARKER_PREFIX,
   BOT_NOTICE_MARKER_PREFIX,
@@ -370,6 +376,18 @@ describe("bot creation wording", () => {
     expect(BOT_CREATION_BULLET).toContain("point them to BOSSMAN's chat");
     // A bot may not imply it can do it itself.
     expect(BOT_CREATION_BULLET).toContain("you can't create one");
+  });
+
+  it("shows the bullet to an ordinary bot and leaves it out for BOSSMAN", () => {
+    const ordinary = hydraPromptFor([hydraExtension]);
+    const bossman = hydraPromptFor([hydraExtension, createBossmanExtension().extension]);
+
+    expect(ordinary).toBe(HYDRA_PROMPT_TEXT);
+    expect(ordinary).toContain(BOT_CREATION_BULLET.trim());
+    expect(bossman).not.toContain("Only BOSSMAN");
+    expect(bossman).not.toContain("you can't create one");
+    // Everything else is unchanged, and the neighbours join cleanly.
+    expect(bossman).toBe(HYDRA_PROMPT_TEXT.replace(BOT_CREATION_BULLET.slice(1), ""));
   });
 
   it("does not offer bot creation to a bot that has no such tool", () => {

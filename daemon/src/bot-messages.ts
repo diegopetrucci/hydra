@@ -126,7 +126,7 @@ import type {
   ToolRegistration,
   Tx,
 } from "@earendil-works/pi-durable";
-import { findRosterBotByName } from "./bot-discovery.js";
+import { resolveRosterBot } from "./bot-discovery.js";
 import { describeError } from "./describe-error.js";
 import {
   BOT_MESSAGE_REQUEST_PREFIX,
@@ -134,7 +134,6 @@ import {
   HYDRA_MARKER_PREFIX,
 } from "./markers.js";
 import type { BotMessageInfo } from "./protocol.js";
-import { NO_REPLY } from "./system-prompt.js";
 import { latestHumanTurn, latestTurn } from "./user-input.js";
 export * from "./bot-messages-model.js";
 import {
@@ -151,9 +150,6 @@ import {
   oneLine,
   botMessageText,
   userTextOf,
-  botReplyText,
-  botNoticeText,
-  cutAnswer,
   type BotNameLookup,
   relayFailedText,
   markerBody,
@@ -167,7 +163,6 @@ import {
   isExchangeComplete,
   isReportOpen,
   canTransition,
-  type ExchangeReport,
   type ExchangeRecord,
   type ArchivedBotItem,
   type ArchivedEnding,
@@ -181,6 +176,13 @@ import {
   type ExchangeSeams,
   clone,
   cleanMessage,
+  wasPlaced,
+  answerText,
+  deliveryOutcomeOf,
+  withStopIntent,
+  buildReport,
+  buildNotice,
+  undeliverableText,
 } from "./bot-messages-model.js";
 
 // ─── Service ──────────────────────────────────────────────────────────────────
@@ -277,6 +279,11 @@ export class ExchangeService {
     const exchange = reserved.exchange;
     // Already delivered by an earlier attempt: report it, admit nothing.
     if (exchange.state !== "reserved") {
+      // Refused and never admitted: the replay is told the same, and nothing is
+      // announced to the sender's chat.
+      if (exchange.submissionId === 0 && exchange.submittedAt === 0) {
+        return { ok: false, message: undeliverableText(input.recipient.name) };
+      }
       return { ok: true, exchange, replay: true };
     }
 
@@ -287,10 +294,7 @@ export class ExchangeService {
       // Nothing can be forwarded either: the send was refused in the sender's
       // own turn, so the tool's error is all the sender is told.
       await this.#move(exchange.id, "failed", { reason: "unreachable" });
-      return {
-        ok: false,
-        message: `Couldn't deliver that: "${input.recipient.name}" has no chat in this daemon.`,
-      };
+      return { ok: false, message: undeliverableText(input.recipient.name) };
     }
 
     let submissionId: number;
@@ -359,14 +363,25 @@ export class ExchangeService {
   async reconcile(): Promise<void> {
     if (!this.#started || this.#stopped || this.#harness === undefined) return;
     await this.#enqueue(async () => {
-      const doc = await this.#harness!.snapshot(ExchangesDoc, BACKGROUND_CONTEXT);
-      const ids = Object.keys(doc?.exchanges ?? {}).sort((a, b) => Number(a) - Number(b));
-      for (const id of ids) {
-        await this.#reconcileDelivery(id);
-        await this.#expireDelivery(id);
-        await this.#reconcileReport(id);
+      try {
+        const doc = await this.#harness!.snapshot(ExchangesDoc, BACKGROUND_CONTEXT);
+        const ids = Object.keys(doc?.exchanges ?? {}).sort((a, b) => Number(a) - Number(b));
+        for (const id of ids) {
+          // One exchange failing must not strand the others.
+          try {
+            await this.#reconcileDelivery(id);
+            await this.#expireDelivery(id);
+            await this.#reconcileReport(id);
+          } catch (error) {
+            process.stderr.write(
+              `[hydra-bot-messages] reconciling exchange ${id} failed (${describeError(error)})\n`,
+            );
+          }
+        }
+      } finally {
+        // Even a failed pass leaves the sweep armed: the next one retries.
+        await this.#armSweep();
       }
-      await this.#armSweep();
     });
   }
 
@@ -658,9 +673,14 @@ export class ExchangeService {
     if (!exchange || isExchangeSettled(exchange.state)) return;
     const recipientId = Number(exchange.recipientId) as ConversationId;
     const submission = await this.#submissionByRequest(recipientId, exchange.requestId);
-    // Never admitted: the startup pass decides, because it is the only one that
-    // can resubmit the payload.
-    if (submission === undefined) return;
+    // Never admitted: the startup pass resubmits the payload, and a sweep settles
+    // one whose deadline has passed, so it cannot hold its slot for good.
+    if (submission === undefined) {
+      if (exchange.state !== "reserved" || this.#now() < exchange.deadline) return;
+      await this.#settleNotice(id, "expired", "expired");
+      await this.#reconcileReport(id);
+      return;
+    }
     // Placed or settled: the outcome path judges it.
     if (wasPlaced(submission)) return;
     if (submission.status !== "queued") {
@@ -674,10 +694,8 @@ export class ExchangeService {
       BACKGROUND_CONTEXT,
       recipientId,
     );
-    const settledWithoutPlacement =
-      withdrawn === "aborted" ||
-      (await this.#settledWithoutPlacement(recipientId, exchange.requestId));
-    if (!settledWithoutPlacement) return;
+    // Anything else settled first (a reset, a placement): the next pass judges it.
+    if (withdrawn !== "aborted") return;
     // A stop recorded while this pass was deciding owns the ending, not the clock.
     const stopped = (await this.#read(id))?.stop?.side === "recipient";
     await this.#settleNotice(id, stopped ? "stopped" : "expired", stopped ? "stopped" : "expired");
@@ -853,12 +871,6 @@ export class ExchangeService {
       async (tx) => tx.submissionByRequest(convId, requestId),
       BACKGROUND_CONTEXT,
     );
-  }
-
-  /** Whether a request pi-durable settled was never placed, so its work can never happen. */
-  async #settledWithoutPlacement(convId: ConversationId, requestId: string): Promise<boolean> {
-    const settled = await this.#submissionByRequest(convId, requestId);
-    return settled !== undefined && !wasPlaced(settled);
   }
 
   /** Reserve one exchange, or refuse it against the caps, in a single commit. */
@@ -1052,7 +1064,6 @@ export class ExchangeService {
    */
   async #admitReservations(): Promise<void> {
     const doc = await this.#harness!.snapshot(ExchangesDoc, BACKGROUND_CONTEXT);
-    const now = this.#now();
     for (const exchange of Object.values(doc?.exchanges ?? {})) {
       if (exchange.state !== "reserved") continue;
       const recipientId = Number(exchange.recipientId) as ConversationId;
@@ -1068,7 +1079,7 @@ export class ExchangeService {
         // has already recorded it, so there is nothing to submit.
         if ((await this.#submissionByRequest(recipientId, exchange.requestId)) !== undefined)
           continue;
-        if (now >= exchange.deadline) {
+        if (this.#now() >= exchange.deadline) {
           await this.#settleNotice(exchange.id, "expired", "expired");
           await this.#reconcileReport(exchange.id);
           continue;
@@ -1108,9 +1119,17 @@ export class ExchangeService {
    */
   async #armSweep(): Promise<void> {
     if (this.#stopped || this.#harness === undefined) return;
-    const doc = await this.#harness
+    const read = await this.#harness
       .snapshot(ExchangesDoc, BACKGROUND_CONTEXT)
+      .then((value) => ({ doc: value }))
       .catch(() => undefined);
+    // A failed read says nothing about the ledger: retry later rather than disarm.
+    if (read === undefined) {
+      this.#cancelSweep();
+      this.#schedule(this.#sweepIntervalMs);
+      return;
+    }
+    const doc = read.doc;
     let deadline: number | null = null;
     let pending = false;
     for (const exchange of Object.values(doc?.exchanges ?? {})) {
@@ -1126,6 +1145,10 @@ export class ExchangeService {
     const remaining = deadline === null ? this.#sweepIntervalMs : deadline - this.#now();
     const delay =
       remaining <= 0 ? this.#sweepIntervalMs : Math.min(remaining, this.#sweepIntervalMs);
+    this.#schedule(delay);
+  }
+
+  #schedule(delay: number): void {
     const timer = setTimeout(() => {
       this.#timer = undefined;
       // A sweep that was already due when `stop()` ran must not read a closed
@@ -1259,131 +1282,6 @@ function archivedItem(exchangeId: string, spec: ItemSpec): ArchivedBotItem {
   return item;
 }
 
-/**
- * Whether pi-durable placed this input in the transcript.
- *
- * Placement is durable evidence that the recipient's turn really ran: an input
- * withdrawn while still queued (`Submission.abort`, a chat reset) settles
- * `unanswered` with no entry, so it can never have been answered.  The stop and
- * expiry paths decide what that means; the submission alone does not say why.
- */
-function wasPlaced(record: SubmissionRecord): boolean {
-  return record.status === "placed" || record.status === "done" || record.entry !== undefined;
-}
-
-/** The visible text of the entry that answered an input. */
-function answerText(entry: EntryRecord | undefined): string {
-  const message = entry?.model?.[0];
-  if (message === undefined || message.role !== "assistant") return "";
-  const blocks: string[] = [];
-  for (const block of message.content) {
-    if (block.type === "text") blocks.push(block.text);
-  }
-  return blocks.join("");
-}
-
-/** What one delivery submission says about its exchange, before it is recorded. */
-type DeliveryOutcome = { state: ExchangeState; reason: ExchangeReason };
-
-/**
- * Read one delivery submission as an outcome, or undefined to leave the exchange
- * open.
- *
- * The answer is the entry pi-durable settled the input with.  A result is quiet
- * when the bot posted nothing visible at the end of it: the final answer is
- * exactly NO_REPLY, or it has no visible text at all (a terminating tool round,
- * which pi-durable settles with its tool-call assistant entry as the answer).
- * That is what the sender would get to relay — nothing — so an empty reply would
- * mislead.  It is deliberately about the *final* answer only: a turn that
- * narrates its tool use and then answers NO_REPLY is quiet.
- *
- * An input that settled without ever being placed is not an outcome: it was
- * withdrawn, not answered, and only the expiry sweep or a stop know why.
- */
-function deliveryOutcomeOf(record: SubmissionRecord, answer: string): DeliveryOutcome | undefined {
-  switch (record.status) {
-    case "queued":
-    case "placed":
-      return undefined;
-    case "done": {
-      const visible = answer.trim();
-      return visible === "" || visible === NO_REPLY
-        ? { state: "quiet", reason: "quiet" }
-        : { state: "answered", reason: "" };
-    }
-    case "unanswered":
-      if (!wasPlaced(record)) return undefined;
-      return { state: "failed", reason: failedReason(record.reason) };
-  }
-}
-
-/**
- * Attribute a delivery that ended in failure to the stop that caused it.
- *
- * The intent is durable before the stop's abort runs, so a withdrawal the abort
- * caused would otherwise be recorded as `failed`/`aborted` by whichever watcher
- * event arrived first.  A run that failed for its own reason — one that had been
- * placed and settled without the abort, or was withdrawn by a chat reset instead —
- * keeps that reason: only an abort or an input that never ran can be the stop's.
- */
-function withStopIntent(
-  exchange: ExchangeRecord,
-  submission: SubmissionRecord,
-  outcome: DeliveryOutcome,
-): DeliveryOutcome {
-  if (outcome.state !== "failed") return outcome;
-  if (exchange.stop?.side !== "recipient") return outcome;
-  const byStop = submission.reason === "aborted" || !wasPlaced(submission);
-  return byStop ? { state: "stopped", reason: "stopped" } : outcome;
-}
-
-/**
- * The report an outcome produces: the answer, cut, or a notice saying why there
- * is none.  Built once, in the commit that settles the delivery, and immutable
- * from then on: a later reconciliation resubmits this text, never a new one.
- */
-function buildReport(
-  exchange: ExchangeRecord,
-  outcome: DeliveryOutcome,
-  answer: string,
-  now: number,
-  maxChars: number,
-): ExchangeReport {
-  if (outcome.state === "answered") {
-    const { body, cut } = cutAnswer(answer.trim(), maxChars);
-    return {
-      kind: "answer",
-      text: botReplyText(exchange.recipientName, body),
-      cut,
-      requestId: `${BOT_REPLY_REQUEST_PREFIX}${exchange.id}`,
-      createdAt: now,
-      submissionId: 0,
-      submittedAt: 0,
-    };
-  }
-  return buildNotice(exchange, outcome.reason, now);
-}
-
-/**
- * The notice report for an exchange that ended without an answer.  Same shape as
- * an answer's report, so every ending is delivered by the same one mechanism.
- */
-function buildNotice(
-  exchange: ExchangeRecord,
-  reason: ExchangeReason,
-  now: number,
-): ExchangeReport {
-  return {
-    kind: "notice",
-    text: botNoticeText(exchange.recipientName, reason),
-    cut: false,
-    requestId: `${BOT_REPLY_REQUEST_PREFIX}${exchange.id}`,
-    createdAt: now,
-    submissionId: 0,
-    submittedAt: 0,
-  };
-}
-
 // ─── The items a chat shows ──────────────────────────────────────────────────
 
 /** One item an exchange renders, before the other bot's current name is looked up. */
@@ -1461,11 +1359,10 @@ async function itemSpecsOf(
   }
 
   // The request: the marked input another bot delivered into this chat.
-  const delivered = await entryOfRequest(
-    tx,
-    Number(exchange.recipientId) as ConversationId,
-    exchange.requestId,
-  );
+  const delivered =
+    forChat === undefined || forChat === exchange.recipientId
+      ? await entryOfRequest(tx, Number(exchange.recipientId) as ConversationId, exchange.requestId)
+      : undefined;
   if (delivered !== undefined) {
     specs.push({
       chatId: exchange.recipientId,
@@ -1479,11 +1376,10 @@ async function itemSpecsOf(
   if (report === null) return specs;
 
   // The reply, or the notice that there is none: the report's input here.
-  const reported = await entryOfRequest(
-    tx,
-    Number(exchange.senderId) as ConversationId,
-    report.requestId,
-  );
+  const reported =
+    forChat === undefined || forChat === exchange.senderId
+      ? await entryOfRequest(tx, Number(exchange.senderId) as ConversationId, report.requestId)
+      : undefined;
   if (reported !== undefined) {
     specs.push({
       chatId: exchange.senderId,
@@ -1871,7 +1767,7 @@ function messagingTools(
       `1–${service.maxMessageChars} characters. ` +
       `At most ${service.maxUnanswered} messages can be waiting for a reply, and at most ` +
       `${service.maxPerInput} can be sent in one of the user's messages. ` +
-      "Use the name list_bots shows.",
+      "Use the id (or name) list_bots shows.",
     parameters: {
       type: "object" as const,
       properties: {
@@ -1879,13 +1775,17 @@ function messagingTools(
           type: "string" as const,
           description: "The other bot's name, as list_bots shows it.",
         },
+        id: {
+          type: "string" as const,
+          description: "The other bot's id, as list_bots shows it. Takes precedence over name.",
+        },
         message: {
           type: "string" as const,
           description:
             "What to say or ask, in full: the other bot sees this and nothing else of this chat.",
         },
       },
-      required: ["name", "message"],
+      required: ["message"],
     },
 
     replay: "safe",
@@ -1904,13 +1804,13 @@ function messagingTools(
       }
       if (!turn) return refusalText(BOT_MESSAGE_NOT_REQUESTED_TEXT);
 
-      const args = rawArgs as { name?: unknown; message?: unknown };
-      const name = typeof args["name"] === "string" ? args["name"].trim() : "";
-      if (name.length === 0) return errorText("say which bot to message.");
+      const args = rawArgs as { id?: unknown; name?: unknown; message?: unknown };
+      const resolved = resolveRosterBot(host.bots(), args);
+      if (!resolved) return errorText("say which bot to message.");
 
       // Resolved exactly as describe_bot resolves it: trimmed, case-insensitive,
       // an exact match wins and an ambiguous name names its candidates.
-      const lookup = findRosterBotByName(host.bots(), name);
+      const { lookup, label } = resolved;
       if (lookup.kind === "unknown") {
         // Name the roster, as describe_bot's unknown-name refusal does: the model
         // corrects itself in one call instead of spending another on list_bots.
@@ -1919,14 +1819,14 @@ function messagingTools(
         const names = host.bots().map((bot) => oneLine(bot.name));
         return errorText(
           names.length === 0
-            ? `no bot is named "${name}", and there are no other bots yet.`
-            : `no bot is named "${name}". The bots are: ${names.join(", ")}.`,
+            ? `no bot ${label}, and there are no other bots yet.`
+            : `no bot ${label}. The bots are: ${names.join(", ")}.`,
         );
       }
       if (lookup.kind === "ambiguous") {
         return errorText(
-          `several bots match "${name}": ${lookup.matches.map((bot) => oneLine(bot.name)).join(", ")}. ` +
-            "Call message_bot with one of those exact names.",
+          `several bots match "${String(args["name"]).trim()}": ${lookup.matches.map((bot) => `${oneLine(bot.name)} [id ${bot.id}]`).join(", ")}. ` +
+            "Call message_bot with one of those ids.",
         );
       }
 

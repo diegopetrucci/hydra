@@ -580,16 +580,19 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
     undefined, // memory
     false, // createPrimaryBot
   );
-  await core.start();
-
+  // Registered before start() so a failed start still releases the harness.
   let closed = false;
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;
-    await core.close();
-    await harness.close(ctx);
+    try {
+      await core.close();
+    } finally {
+      await harness.close(ctx);
+    }
   };
   cleanup.push(close);
+  await core.start();
 
   // Scripted responses: each queued factory answers one model request; when the
   // queue is empty the bot answers "done".
@@ -722,10 +725,25 @@ describe("memory tools", () => {
       "Preferences:\n- [1] Use bullet points. (saved ",
     );
     expect(f.requests.at(-1)!.sections["memory"]).toContain("updated ");
-    // Section order: the base prompt first, <about-you> before <memory>.
-    const order = f.requests.at(-1)!.sectionOrder;
-    expect(order.indexOf("hydra")).toBe(0);
-    expect(order.indexOf("about-you")).toBeLessThan(order.indexOf("memory"));
+  }, 30_000);
+
+  it("renders <about-you> before <memory>, after the base prompt, once both are set", async () => {
+    const f = await makeFixture();
+    const botId = await f.createBot("Memory Bot");
+    const convId = Number(botId) as ConversationId;
+    expect(await f.service.setAboutYouField("name", "Diego")).toMatchObject({ ok: true });
+    expect(await f.service.remember(convId, "fact", "The team is TIMMERFLOTTE.")).toMatchObject({
+      ok: true,
+    });
+
+    f.queue(answers(f));
+    await f.say(botId, "hello");
+    const { sections, sectionOrder } = f.requests.at(-1)!;
+    expect(sections["about-you"]).toContain("Diego");
+    expect(sections["memory"]).toContain("TIMMERFLOTTE");
+    // Both arrive in this one request, so their order is the rendered order.
+    expect(sectionOrder.indexOf("hydra")).toBe(0);
+    expect(sectionOrder.indexOf("about-you")).toBeLessThan(sectionOrder.indexOf("memory"));
   }, 30_000);
 
   it("update_memory and forget change the entry the id names", async () => {

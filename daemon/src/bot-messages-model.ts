@@ -22,6 +22,7 @@ import {
 } from "./markers.js";
 import type { BotMessageInfo } from "./protocol.js";
 import type { ExchangeService } from "./bot-messages.js";
+import { NO_REPLY } from "./system-prompt.js";
 import { lastUserText } from "./user-input.js";
 
 // ─── Limits and names ─────────────────────────────────────────────────────────
@@ -381,7 +382,11 @@ export const EXCHANGE_STATE_ORDER: Readonly<Record<ExchangeState, number>> = {
  * is over.
  */
 export function stateRank(state: ExchangeState): number {
-  return EXCHANGE_STATE_ORDER[state] ?? EXCHANGE_STATE_ORDER.relay_failed;
+  // Own keys only: a stored state named like an inherited property ("toString")
+  // is as unknown as any other.
+  return Object.hasOwn(EXCHANGE_STATE_ORDER, state)
+    ? EXCHANGE_STATE_ORDER[state]
+    : EXCHANGE_STATE_ORDER.relay_failed;
 }
 
 /** The ranks a settled exchange can hold: B's side ended and its report exists. */
@@ -638,12 +643,15 @@ function isLedgerDoc(value: JsonObject): value is JsonObject & ExchangesDocValue
 export function migrateExchanges(value: JsonObject, fromVersion: number): ExchangesDocValue {
   if (!isLedgerDoc(value)) throw new Error("the bot exchange ledger has an unexpected shape");
   const doc: ExchangesDocValue = value;
+  // Every version reads the exchanges as a dictionary, so a ledger that omitted it
+  // (a counter and nothing else) starts with none.
+  doc.exchanges ??= {};
   if (fromVersion >= 4) return doc;
   // Version 4 keeps the items of pruned exchanges; an older ledger pruned nothing
   // it kept, so its archive starts empty and its history is what it always was.
   doc.archived ??= [];
   if (fromVersion >= 3) return doc;
-  for (const exchange of Object.values(doc.exchanges ?? {})) {
+  for (const exchange of Object.values(doc.exchanges)) {
     exchange.stop ??= null;
     if (fromVersion < 2) {
       exchange.settledAt ??= 0;
@@ -665,7 +673,7 @@ export function migrateExchanges(value: JsonObject, fromVersion: number): Exchan
       }
     }
     // Anything still unranked: terminal, out of the unanswered slots, and over.
-    if (!((exchange.state as string) in EXCHANGE_STATE_ORDER)) {
+    if (!Object.hasOwn(EXCHANGE_STATE_ORDER, exchange.state as string)) {
       exchange.state = "failed";
       if (!exchange.reason) exchange.reason = "model_error";
       exchange.settledAt ??= exchange.createdAt;
@@ -807,4 +815,139 @@ export function cleanMessage(
     };
   }
   return { message };
+}
+
+// ─── Reading a delivery's submission ─────────────────────────────────────────
+
+/**
+ * Whether pi-durable placed this input in the transcript.
+ *
+ * Placement is durable evidence that the recipient's turn really ran: an input
+ * withdrawn while still queued (`Submission.abort`, a chat reset) settles
+ * `unanswered` with no entry, so it can never have been answered.  The stop and
+ * expiry paths decide what that means; the submission alone does not say why.
+ */
+export function wasPlaced(record: SubmissionRecord): boolean {
+  return record.status === "placed" || record.status === "done" || record.entry !== undefined;
+}
+
+/** The visible text of the entry that answered an input. */
+export function answerText(entry: EntryRecord | undefined): string {
+  const message = entry?.model?.[0];
+  if (message === undefined || message.role !== "assistant") return "";
+  const blocks: string[] = [];
+  for (const block of message.content) {
+    if (block.type === "text") blocks.push(block.text);
+  }
+  return blocks.join("");
+}
+
+/** What one delivery submission says about its exchange, before it is recorded. */
+export type DeliveryOutcome = { state: ExchangeState; reason: ExchangeReason };
+
+/**
+ * Read one delivery submission as an outcome, or undefined to leave the exchange
+ * open.
+ *
+ * The answer is the entry pi-durable settled the input with.  A result is quiet
+ * when the bot posted nothing visible at the end of it: the final answer is
+ * exactly NO_REPLY, or it has no visible text at all (a terminating tool round,
+ * which pi-durable settles with its tool-call assistant entry as the answer).
+ * That is what the sender would get to relay — nothing — so an empty reply would
+ * mislead.  It is deliberately about the *final* answer only: a turn that
+ * narrates its tool use and then answers NO_REPLY is quiet.
+ *
+ * An input that settled without ever being placed is not an outcome: it was
+ * withdrawn, not answered, and only the expiry sweep or a stop know why.
+ */
+export function deliveryOutcomeOf(
+  record: SubmissionRecord,
+  answer: string,
+): DeliveryOutcome | undefined {
+  switch (record.status) {
+    case "queued":
+    case "placed":
+      return undefined;
+    case "done": {
+      const visible = answer.trim();
+      return visible === "" || visible === NO_REPLY
+        ? { state: "quiet", reason: "quiet" }
+        : { state: "answered", reason: "" };
+    }
+    case "unanswered":
+      if (!wasPlaced(record)) return undefined;
+      return { state: "failed", reason: failedReason(record.reason) };
+  }
+}
+
+/**
+ * Attribute a delivery that ended in failure to the stop that caused it.
+ *
+ * The intent is durable before the stop's abort runs, so a withdrawal the abort
+ * caused would otherwise be recorded as `failed`/`aborted` by whichever watcher
+ * event arrived first.  A run that failed for its own reason — one that had been
+ * placed and settled without the abort, or was withdrawn by a chat reset instead —
+ * keeps that reason: only an abort or an input that never ran can be the stop's.
+ */
+export function withStopIntent(
+  exchange: ExchangeRecord,
+  submission: SubmissionRecord,
+  outcome: DeliveryOutcome,
+): DeliveryOutcome {
+  if (outcome.state !== "failed") return outcome;
+  if (exchange.stop?.side !== "recipient") return outcome;
+  const byStop = submission.reason === "aborted" || !wasPlaced(submission);
+  return byStop ? { state: "stopped", reason: "stopped" } : outcome;
+}
+
+/**
+ * The report an outcome produces: the answer, cut, or a notice saying why there
+ * is none.  Built once, in the commit that settles the delivery, and immutable
+ * from then on: a later reconciliation resubmits this text, never a new one.
+ */
+export function buildReport(
+  exchange: ExchangeRecord,
+  outcome: DeliveryOutcome,
+  answer: string,
+  now: number,
+  maxChars: number,
+): ExchangeReport {
+  if (outcome.state === "answered") {
+    const { body, cut } = cutAnswer(answer.trim(), maxChars);
+    return {
+      kind: "answer",
+      text: botReplyText(exchange.recipientName, body),
+      cut,
+      requestId: `${BOT_REPLY_REQUEST_PREFIX}${exchange.id}`,
+      createdAt: now,
+      submissionId: 0,
+      submittedAt: 0,
+    };
+  }
+  return buildNotice(exchange, outcome.reason, now);
+}
+
+/**
+ * The notice report for an exchange that ended without an answer.  Same shape as
+ * an answer's report, so every ending is delivered by the same one mechanism.
+ */
+export function buildNotice(
+  exchange: ExchangeRecord,
+  reason: ExchangeReason,
+  now: number,
+): ExchangeReport {
+  return {
+    kind: "notice",
+    text: botNoticeText(exchange.recipientName, reason),
+    cut: false,
+    requestId: `${BOT_REPLY_REQUEST_PREFIX}${exchange.id}`,
+    createdAt: now,
+    submissionId: 0,
+    submittedAt: 0,
+  };
+}
+
+/** What a refused send tells the sender: the recipient has no chat to deliver to. */
+export function undeliverableText(recipientName: string): string {
+  return `Couldn't deliver that: "${recipientName}" has no chat in this daemon.`;
 }

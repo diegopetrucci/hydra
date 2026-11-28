@@ -262,12 +262,15 @@ describe("BOSSMAN at startup", () => {
       {
         const { harness, models } = await openHarness(await openNodeSqliteStorage(dbPath));
         const core = makeCore(harness, models, []);
-        await core.start();
-        const bots = await listBots(core);
-        expect(bots).toHaveLength(1);
-        botId = bots[0]!.id;
-        await core.close();
-        await harness.close(ctx);
+        try {
+          await core.start();
+          const bots = await listBots(core);
+          expect(bots).toHaveLength(1);
+          botId = bots[0]!.id;
+        } finally {
+          await core.close();
+          await harness.close(ctx);
+        }
       }
 
       // ── Session 2: a restart of the same data directory ──
@@ -275,8 +278,8 @@ describe("BOSSMAN at startup", () => {
         const { harness, models } = await openHarness(await openNodeSqliteStorage(dbPath));
         const events: ProtocolEvent[] = [];
         const core = makeCore(harness, models, events);
-        await core.start();
         try {
+          await core.start();
           const bots = await listBots(core);
           expect(bots).toHaveLength(1);
           expect(bots[0]!.id).toBe(botId);
@@ -302,35 +305,38 @@ describe("BOSSMAN at startup", () => {
       // registry record with no role field, and nothing primary ──
       {
         const { harness } = await openHarness(await openNodeSqliteStorage(dbPath));
-        const conv = await harness.createConversation(
-          {
-            ownership: { kind: "ownerless" },
-            agent: { model: { provider: BOT_MODEL.provider, modelId: BOT_MODEL.modelId } },
-            init: async (tx, convId) => {
-              const doc = await tx.doc(BotsRegistryDoc);
-              doc.bots[String(convId)] = {
-                name: "Existing Bot",
-                instructions: "Keep me as I am.",
-                provider: BOT_MODEL.provider,
-                modelId: BOT_MODEL.modelId,
-                createdAt: new Date(1_000).toISOString(),
-                lastMessagePreview: "",
-                lastMessageAt: "",
-              };
+        try {
+          const conv = await harness.createConversation(
+            {
+              ownership: { kind: "ownerless" },
+              agent: { model: { provider: BOT_MODEL.provider, modelId: BOT_MODEL.modelId } },
+              init: async (tx, convId) => {
+                const doc = await tx.doc(BotsRegistryDoc);
+                doc.bots[String(convId)] = {
+                  name: "Existing Bot",
+                  instructions: "Keep me as I am.",
+                  provider: BOT_MODEL.provider,
+                  modelId: BOT_MODEL.modelId,
+                  createdAt: new Date(1_000).toISOString(),
+                  lastMessagePreview: "",
+                  lastMessageAt: "",
+                };
+              },
             },
-          },
-          ctx,
-        );
-        existingId = String(conv.id);
-        await harness.close(ctx);
+            ctx,
+          );
+          existingId = String(conv.id);
+        } finally {
+          await harness.close(ctx);
+        }
       }
 
       // ── Session 2: BOSSMAN joins them ──
       {
         const { harness, models } = await openHarness(await openNodeSqliteStorage(dbPath));
         const core = makeCore(harness, models, []);
-        await core.start();
         try {
+          await core.start();
           const bots = await listBots(core);
           expect(bots).toHaveLength(2);
 
@@ -484,12 +490,15 @@ describe("BOSSMAN's intro on the first sign-in", () => {
         const events: ProtocolEvent[] = [];
         const core = makeCore(harness, models, events, { botModel: TEST_BOT_MODEL });
         faux.setResponses([fauxAssistantMessage(fauxText("Hi, I'm BOSSMAN."))]);
-        await core.start();
-        botId = (await listBots(core))[0]!.id;
-        await waitFor(() => eventsFor(events, "message.completed", botId).length === 1);
-        expect(await introCount(harness, botId)).toBe(1);
-        await core.close();
-        await harness.close(ctx);
+        try {
+          await core.start();
+          botId = (await listBots(core))[0]!.id;
+          await waitFor(() => eventsFor(events, "message.completed", botId).length === 1);
+          expect(await introCount(harness, botId)).toBe(1);
+        } finally {
+          await core.close();
+          await harness.close(ctx);
+        }
       }
 
       // ── Session 2: signed in again, but the intro is behind it ──
@@ -499,8 +508,8 @@ describe("BOSSMAN's intro on the first sign-in", () => {
         const core = makeCore(harness, models, events, { botModel: TEST_BOT_MODEL });
         // Nothing is queued for the faux model: a second intro would fail loudly.
         faux.setResponses([]);
-        await core.start();
         try {
+          await core.start();
           await new Promise<void>((r) => setTimeout(r, 500));
           expect(eventsFor(events, "message.started", botId)).toHaveLength(0);
           expect(await introCount(harness, botId)).toBe(1);
@@ -939,33 +948,36 @@ describe("which bot gets which extension", () => {
       // role "primary", agent with a model only, no extension selection ──
       {
         const { harness } = await openHarness(await openNodeSqliteStorage(dbPath));
-        const conv = await harness.createConversation(
-          {
-            ownership: { kind: "ownerless" },
-            agent: {
-              model: { provider: BOT_MODEL.provider, modelId: BOT_MODEL.modelId },
-              instructions: "",
-            },
-            init: async (tx, convId) => {
-              const doc = await tx.doc(BotsRegistryDoc);
-              doc.bots[String(convId)] = {
-                name: BOSSMAN_NAME,
-                role: "primary",
+        try {
+          const conv = await harness.createConversation(
+            {
+              ownership: { kind: "ownerless" },
+              agent: {
+                model: { provider: BOT_MODEL.provider, modelId: BOT_MODEL.modelId },
                 instructions: "",
-                provider: BOT_MODEL.provider,
-                modelId: BOT_MODEL.modelId,
-                createdAt: new Date(1_000).toISOString(),
-                lastMessagePreview: "",
-                lastMessageAt: "",
-              };
+              },
+              init: async (tx, convId) => {
+                const doc = await tx.doc(BotsRegistryDoc);
+                doc.bots[String(convId)] = {
+                  name: BOSSMAN_NAME,
+                  role: "primary",
+                  instructions: "",
+                  provider: BOT_MODEL.provider,
+                  modelId: BOT_MODEL.modelId,
+                  createdAt: new Date(1_000).toISOString(),
+                  lastMessagePreview: "",
+                  lastMessageAt: "",
+                };
+              },
             },
-          },
-          ctx,
-        );
-        botId = String(conv.id);
-        // No intro behind it: this BOSSMAN has never had one.
-        expect(await introCount(harness, botId)).toBe(0);
-        await harness.close(ctx);
+            ctx,
+          );
+          botId = String(conv.id);
+          // No intro behind it: this BOSSMAN has never had one.
+          expect(await introCount(harness, botId)).toBe(0);
+        } finally {
+          await harness.close(ctx);
+        }
       }
 
       // ── Session 2: signed in (TEST_BOT_MODEL). Its first request is the
@@ -1103,8 +1115,8 @@ describe("the bot roster in every bot's conversation", () => {
       await f.say(bossmanId, "What bots do I have?");
       const bossmanList = (await toolResults(f.harness, bossmanId)).at(-1)!;
       expect(bossmanList.isError).toBe(false);
-      expect(bossmanList.text.split("\n")[0]).toBe(
-        `- ${BOSSMAN_NAME} (main bot): (no instructions)`,
+      expect(bossmanList.text.split("\n")[0]).toMatch(
+        new RegExp(`^- ${BOSSMAN_NAME} \\[id \\d+\\] \\(main bot\\): \\(no instructions\\)$`),
       );
 
       // ... and another bot gets the same answer, name for name.
@@ -1452,7 +1464,7 @@ describe("list_bots", () => {
 
       const [result] = await toolResults(f.harness, bossmanId);
       expect(result!.isError).toBe(false);
-      const lines = result!.text.split("\n");
+      const lines = withoutIds(result!).text.split("\n");
       // The bots, a blank line, then the note on what the list does not show.
       expect(lines).toHaveLength(5);
       expect(lines[0]).toBe(`- ${BOSSMAN_NAME} (main bot): (no instructions)`);
@@ -1518,7 +1530,15 @@ async function callDiscoveryTool(
 
 /** What `list_bots` returns, with a host bound and no model turn in between. */
 function callListBots(host: BotRosterHost): Promise<{ isError: boolean; text: string }> {
-  return callDiscoveryTool(host, "list_bots");
+  return callDiscoveryTool(host, "list_bots").then(withoutIds);
+}
+
+/** `list_bots` shows each bot's id; most tests are about the rest of the line. */
+function withoutIds(result: { isError: boolean; text: string }): {
+  isError: boolean;
+  text: string;
+} {
+  return { ...result, text: result.text.replace(/ \[id \d+\]/g, "") };
 }
 
 /** BOSSMAN, a bot whose job lives in routines, and one that only has instructions. */
@@ -2018,7 +2038,29 @@ describe("describe_bot", () => {
     // Neither exact, and two bots answer to it: name both rather than guess.
     expect(await callDiscoveryTool(host, "describe_bot", { name: "Ci" })).toEqual({
       isError: true,
-      text: 'Error: several bots match "Ci": CI, ci. Call describe_bot with one of those exact names.',
+      text: 'Error: several bots match "Ci": CI [id 2], ci [id 3]. Call describe_bot with one of those ids.',
+    });
+  });
+
+  it("list_bots shows each bot's id, and describe_bot takes it even when the name folds whitespace", async () => {
+    const bots: RosterBot[] = [
+      { id: "1", name: BOSSMAN_NAME, primary: true, instructions: "" },
+      { id: "7", name: "Release  Bot", primary: false, instructions: "Ship it." },
+      { id: "8", name: "Release Bot", primary: false, instructions: "Other." },
+    ];
+    const host = discoveryHost(bots, async () => []);
+
+    const list = await callDiscoveryTool(host, "list_bots");
+    expect(list.text).toContain("- Release Bot [id 7]: Ship it.");
+
+    const byId = await callDiscoveryTool(host, "describe_bot", { id: "7" });
+    expect(byId.isError).toBe(false);
+    expect(byId.text).toContain("    Ship it.");
+    expect(byId.text).not.toContain("Other.");
+
+    expect(await callDiscoveryTool(host, "describe_bot", { id: "99" })).toEqual({
+      isError: true,
+      text: "Error: no bot has the id 99. Call list_bots for the bot names.",
     });
   });
 
@@ -2135,7 +2177,7 @@ describe("list_bots with the daemon's routines service", () => {
 
       const result = (await toolResults(f.harness, bossmanId)).at(-1)!;
       expect(result.isError).toBe(false);
-      expect(result.text).toBe(
+      expect(withoutIds(result).text).toBe(
         [
           `- ${BOSSMAN_NAME} (main bot): (no instructions)`,
           "- CI: (no instructions)",

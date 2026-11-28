@@ -511,10 +511,8 @@ public struct ChatFeature {
     /// comparison. An arriving item that has no entry keeps that same comparison and no
     /// rank: before the first message with a strictly greater `createdAt`, else at the end.
     ///
-    /// One case a single insertion cannot settle: an anchored item arriving after a
-    /// standalone one it shares a timestamp with stays below it, where daemon history puts
-    /// the standalone item after the anchored one. It takes an entry's timestamp and a
-    /// withdrawn relay's finish time landing on the same millisecond.
+    /// An anchored item arriving after a standalone one it shares a timestamp with goes
+    /// before it, as daemon history puts the standalone item after the anchored one.
     ///
     /// One case is settled a step later, in this same function: a send whose own entry is
     /// still streaming in (`isSendOfStreamingEntry`), whose row steps over that bubble.
@@ -533,18 +531,36 @@ public struct ChatFeature {
         // comparison carries on, so a second send of the same entry lands behind the first,
         // in the order the ledger made them.
         var isSteppingOverOwnEntry = isSendOfStreamingEntry(message, in: messages)
-        return messages.firstIndex { existing in
+        var hasSteppedOverOwnEntry = false
+        let index = messages.firstIndex { existing in
             if isSteppingOverOwnEntry, existing.isStreamingBubble {
                 isSteppingOverOwnEntry = false
+                hasSteppedOverOwnEntry = true
                 return false
             }
+            if existing.transcriptEntryID == entryID { hasSteppedOverOwnEntry = true }
             guard let existingEntryID = existing.transcriptEntryID else {
-                return !existing.isUnanchoredBotItem || existing.createdAt > message.createdAt
+                // An accepted user turn not yet reconciled: the entry it will become is older
+                // than anything an arriving anchored item belongs to, so the item goes after it.
+                // Not past the item's own entry, though: a turn after that entry's message
+                // (or its streaming bubble) is newer than the item's anchor, so the item
+                // stays above it.
+                if existing.isPendingUserTurn { return hasSteppedOverOwnEntry }
+                return !existing.isUnanchoredBotItem || existing.createdAt >= message.createdAt
             }
             return existingEntryID == entryID
                 ? existing.kindRank > message.kindRank
                 : existingEntryID > entryID
         } ?? messages.count
+        // The time tie rule above must not carry the item past transcript order: it never
+        // lands before a message of an older entry (or of its own entry, ranked no later).
+        let floor = messages.lastIndex { existing in
+            guard let existingEntryID = existing.transcriptEntryID else { return false }
+            return existingEntryID == entryID
+                ? existing.kindRank <= message.kindRank
+                : existingEntryID < entryID
+        }.map { $0 + 1 } ?? 0
+        return max(index, floor)
     }
 
     /// Whether this message is a send anchored to an assistant entry that is still streaming
@@ -586,6 +602,15 @@ private extension ChatMessage {
     var isUnanchoredBotItem: Bool {
         guard let botMessage else { return false }
         return botMessage.entryID == nil
+    }
+
+    /// Whether this is a user turn the daemon accepted (or is still sending) that history has
+    /// not yet replaced with its transcript entry.
+    var isPendingUserTurn: Bool {
+        switch kind {
+        case .optimistic, .failed: true
+        default: false
+        }
     }
 
     /// Whether this is the assistant reply still streaming in: it carries no durable entry
