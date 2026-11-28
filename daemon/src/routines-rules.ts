@@ -78,6 +78,26 @@ export function parseTimeOfDay(time: string): { h: number; m: number } | null {
  * skipped by the spring-forward gap: a one-off must never be silently moved.
  * The gap applies to 'HH:MM' too, on the day it selects.
  */
+function repeatedLocalTime(d: Date, h: number, m: number, nowMs: number): number | null {
+  const base = d.getTime();
+  const offsets = new Set<number>();
+  // Wall-clock offsets seen in the next day cover every fall-back shift.
+  for (let hours = 0; hours <= 24; hours++) {
+    offsets.add(new Date(base + hours * 3_600_000).getTimezoneOffset());
+  }
+  const first = d.getTimezoneOffset();
+  const candidates: number[] = [];
+  for (const off of offsets) {
+    if (off <= first) continue;
+    const t = base + (off - first) * 60_000;
+    const c = new Date(t);
+    if (t > nowMs && c.getDate() === d.getDate() && c.getHours() === h && c.getMinutes() === m) {
+      candidates.push(t);
+    }
+  }
+  return candidates.length > 0 ? Math.min(...candidates) : null;
+}
+
 export function parseOnceAt(at: string, nowMs: number): { ms: number } | { error: string } {
   const hm = /^(\d{1,2}):(\d{2})$/.exec(at);
   if (hm) {
@@ -91,21 +111,12 @@ export function parseOnceAt(at: string, nowMs: number): { ms: number } | { error
       new Date(now.getFullYear(), now.getMonth(), now.getDate() + dayOffset, h, m, 0, 0);
     let d = candidate(0);
     if (d.getTime() <= nowMs) {
-      // DST fall-back repeats a local time; the first pass is behind us but the
-      // second may still be ahead today.
-      // The repeat is as far ahead as the clock went back, which is not always an
-      // hour (Lord Howe moves 30 minutes).
-      const shiftMin =
-        new Date(d.getTime() + 2 * 3_600_000).getTimezoneOffset() - d.getTimezoneOffset();
-      const second = new Date(d.getTime() + Math.max(shiftMin, 0) * 60_000);
-      if (
-        second.getTime() > nowMs &&
-        second.getDate() === d.getDate() &&
-        second.getHours() === h &&
-        second.getMinutes() === m
-      ) {
-        return { ms: second.getTime() };
-      }
+      // DST fall-back repeats a local time; the first pass is behind us but a
+      // later one may still be ahead today. The repeat is as far ahead as the
+      // clock went back (not always an hour, and up to several), so every
+      // possible instant of the local time is tried, earliest first.
+      const second = repeatedLocalTime(d, h, m, nowMs);
+      if (second !== null) return { ms: second };
       d = candidate(1);
     }
     // DST gap check: the chosen day has no such local time (clocks spring
@@ -176,13 +187,18 @@ export function nextOccurrence(rule: RoutineRule, afterMs: number): number | nul
   if (rule.kind === "every") {
     const step = rule.minutes * 60_000;
     if (!(step > 0)) throw new Error("nextOccurrence: 'every' needs a positive interval");
-    if (afterMs < rule.anchor) return rule.anchor;
-    // Slots are whole milliseconds; a fractional step must never yield a slot
-    // that is not strictly after `afterMs`.
-    let k = Math.floor((afterMs - rule.anchor) / step) + 1;
-    let slot = Math.ceil(rule.anchor + k * step);
-    while (slot <= afterMs) slot = Math.ceil(rule.anchor + ++k * step);
-    return slot;
+    // Slots are whole milliseconds, the anchor included.
+    const anchor = Math.ceil(rule.anchor);
+    if (afterMs < anchor) return anchor;
+    // A fractional step must never yield a slot that is not strictly after
+    // `afterMs`. A huge anchor can make `++k` stop changing the slot, so the
+    // search is bounded and gives up (no occurrence) instead of spinning.
+    let k = Math.floor((afterMs - anchor) / step) + 1;
+    for (let tries = 0; tries < 8; tries++, k++) {
+      const slot = Math.ceil(anchor + k * step);
+      if (slot > afterMs) return slot;
+    }
+    return null;
   }
 
   if (rule.kind === "once") {
@@ -282,6 +298,8 @@ export type ValidatedRule = { rule: RoutineRule } | { error: string };
  * Validate and normalise an untrusted rule (tool args or protocol input).
  * Weekly days are deduplicated and sorted; everything else is range-checked.
  */
+const MAX_ANCHOR_MS = 1e14;
+
 export function validateRule(input: unknown, nowMs: number, limits: RuleLimits): ValidatedRule {
   if (!input || typeof input !== "object") return { error: "A routine rule must be an object." };
   const raw = input as Record<string, unknown>;
@@ -305,6 +323,9 @@ export function validateRule(input: unknown, nowMs: number, limits: RuleLimits):
     if (anchorRaw !== undefined) {
       if (typeof anchorRaw !== "number" || !Number.isFinite(anchorRaw)) {
         return { error: "'anchor' must be an epoch-milliseconds number." };
+      }
+      if (!Number.isSafeInteger(anchorRaw) || Math.abs(anchorRaw) > MAX_ANCHOR_MS) {
+        return { error: "'anchor' must be a whole number of epoch milliseconds within ±1e14." };
       }
       anchor = anchorRaw;
     }

@@ -473,58 +473,70 @@ async function liveRunners(fixture: Fixture) {
 
 describe("a scheduled run", () => {
   it("records the run, admits exactly one input and hides the prompt from history", async () => {
-    const f = await makeFixture();
-
-    const created = await f.service.create(f.convId, {
-      name: "Standup",
-      instruction: "Post the standup reminder.",
-      rule: { kind: "every", minutes: 0.02 },
+    // A valid second slot (every 1.2 seconds) must not be admitted on a slow
+    // worker before the counts below are read: hold its wake until the end.
+    const secondWake = makeGate();
+    let wakes = 0;
+    const f = await makeFixture({
+      seams: {
+        beforeWake: async () => {
+          wakes += 1;
+          if (wakes > 1) await secondWake.promise;
+        },
+      },
     });
-    expect(created.ok).toBe(true);
-    if (!created.ok) throw new Error("create failed");
 
-    await waitFor(() => f.prompts.some((text) => text.startsWith(ROUTINE_MARKER)));
-    // The model answers "noted", so the run settles as a reply.
-    await waitFor(async () => (await routine(f, "r1")).runs[0]?.status === "replied");
-    // Fence the scheduler: a valid second slot (every 1.2 seconds) must not be
-    // admitted on a slow worker before the counts below are read.
-    f.service.stop();
+    try {
+      const created = await f.service.create(f.convId, {
+        name: "Standup",
+        instruction: "Post the standup reminder.",
+        rule: { kind: "every", minutes: 0.02 },
+      });
+      expect(created.ok).toBe(true);
+      if (!created.ok) throw new Error("create failed");
 
-    const recorded = await routine(f, "r1");
-    expect(recorded.active).toBe(true);
-    expect(recorded.done).toBe(false);
-    expect(recorded.revision).toBe(1);
-    expect(recorded.runs).toHaveLength(1);
-    expect(recorded.runs[0]).toMatchObject({
-      id: `s-${created.value.nextAt}`,
-      trigger: "scheduled",
-      scheduledAt: created.value.nextAt,
-      status: "replied",
-      reason: "",
-    });
-    expect(recorded.runs[0]!.submissionId).toBeGreaterThan(0);
-    // Scheduled vs actual: the due time, when it started and when it settled.
-    expect(recorded.runs[0]!.queuedAt).toBeGreaterThanOrEqual(recorded.runs[0]!.scheduledAt);
-    expect(recorded.runs[0]!.startedAt).toBeGreaterThanOrEqual(recorded.runs[0]!.queuedAt);
-    expect(recorded.runs[0]!.finishedAt).toBeGreaterThanOrEqual(recorded.runs[0]!.startedAt);
-    expect(recorded.nextAt).toBe(created.value.nextAt + 0.02 * 60_000);
+      await waitFor(() => f.prompts.some((text) => text.startsWith(ROUTINE_MARKER)));
+      // The model answers "noted", so the run settles as a reply.
+      await waitFor(async () => (await routine(f, "r1")).runs[0]?.status === "replied");
 
-    const submissions = await routineSubmissions(f, "r1");
-    expect(submissions).toHaveLength(1);
-    expect(submissions[0]!.status).not.toBe("queued");
+      const recorded = await routine(f, "r1");
+      expect(recorded.active).toBe(true);
+      expect(recorded.done).toBe(false);
+      expect(recorded.revision).toBe(1);
+      expect(recorded.runs).toHaveLength(1);
+      expect(recorded.runs[0]).toMatchObject({
+        id: `s-${created.value.nextAt}`,
+        trigger: "scheduled",
+        scheduledAt: created.value.nextAt,
+        status: "replied",
+        reason: "",
+      });
+      expect(recorded.runs[0]!.submissionId).toBeGreaterThan(0);
+      // Scheduled vs actual: the due time, when it started and when it settled.
+      expect(recorded.runs[0]!.queuedAt).toBeGreaterThanOrEqual(recorded.runs[0]!.scheduledAt);
+      expect(recorded.runs[0]!.startedAt).toBeGreaterThanOrEqual(recorded.runs[0]!.queuedAt);
+      expect(recorded.runs[0]!.finishedAt).toBeGreaterThanOrEqual(recorded.runs[0]!.startedAt);
+      expect(recorded.nextAt).toBe(created.value.nextAt + 0.02 * 60_000);
 
-    const prompt = f.prompts.find((text) => text.startsWith(ROUTINE_MARKER))!;
-    expect(prompt).toContain('Routine "Standup"');
-    expect(prompt).toContain("Post the standup reminder.");
-    expect(prompt).toContain("every 0.02 minutes");
-    expect(prompt).toContain(fmtLocalTime(created.value.nextAt));
-    expect(prompt).toContain("reply with exactly NO_REPLY");
+      const submissions = await routineSubmissions(f, "r1");
+      expect(submissions).toHaveLength(1);
+      expect(submissions[0]!.status).not.toBe("queued");
 
-    // bots.history hides the routine prompt, like every hidden trigger.
-    const history = await f.core.handleRequest({ id: "h", type: "bots.history", botId: f.botId });
-    const messages = (history as unknown as { result: Array<{ role: string; text: string }> })
-      .result;
-    expect(messages.some((message) => message.text.includes(ROUTINE_MARKER))).toBe(false);
+      const prompt = f.prompts.find((text) => text.startsWith(ROUTINE_MARKER))!;
+      expect(prompt).toContain('Routine "Standup"');
+      expect(prompt).toContain("Post the standup reminder.");
+      expect(prompt).toContain("every 0.02 minutes");
+      expect(prompt).toContain(fmtLocalTime(created.value.nextAt));
+      expect(prompt).toContain("reply with exactly NO_REPLY");
+
+      // bots.history hides the routine prompt, like every hidden trigger.
+      const history = await f.core.handleRequest({ id: "h", type: "bots.history", botId: f.botId });
+      const messages = (history as unknown as { result: Array<{ role: string; text: string }> })
+        .result;
+      expect(messages.some((message) => message.text.includes(ROUTINE_MARKER))).toBe(false);
+    } finally {
+      secondWake.release();
+    }
   }, 60_000);
 });
 
@@ -941,6 +953,24 @@ describe("once", () => {
     expect((await routine(f, "r1")).done).toBe(true);
 
     await waitFor(async () => (await liveRunners(f)).length === 0);
+  }, 60_000);
+
+  it("does not claim a one-off ran when resuming it after its time passed while paused", async () => {
+    const f = await makeFixture({ minIntervalMinutes: 5 });
+    const created = await f.service.create(f.convId, {
+      name: "Paused one off",
+      instruction: "Say it once.",
+      rule: { kind: "once", at: f.clock.now() + 3_600_000 },
+    });
+    expect(created.ok).toBe(true);
+    expect((await f.service.pause(f.convId, "r1")).ok).toBe(true);
+    f.clock.advance(2 * 3_600_000);
+
+    const resumed = await f.service.resume(f.convId, "r1");
+    expect(resumed).toMatchObject({ ok: false, code: "done" });
+    if (resumed.ok) throw new Error("expected a refusal");
+    expect(resumed.message).not.toContain("already run");
+    expect((await routine(f, "r1")).runs).toHaveLength(0);
   }, 60_000);
 });
 
@@ -3860,13 +3890,17 @@ function failOnce(): () => void {
 
 describe("a retry after a failed withdrawal", () => {
   async function queuedRoutine(seams: RoutineSeams): Promise<Fixture> {
-    const f = await makeFixture({ minIntervalMinutes: 0.02, seams });
+    // A queued manual run, on an hourly routine: no next-slot sweep can expire
+    // the input while the test runs (the clock never advances).
+    const f = await makeFixture({ minIntervalMinutes: 5, seams });
     await f.service.create(f.convId, {
       name: "Fenced",
       instruction: "Do it.",
-      rule: { kind: "every", minutes: 0.02 },
+      rule: { kind: "every", minutes: 60 },
     });
     await say(f, "hold");
+    await waitFor(() => f.prompts.includes("hold"));
+    await f.service.runNow(f.convId, "r1", "c1");
     await waitFor(async () =>
       (await routineSubmissions(f, "r1")).some((item) => item.status === "queued"),
     );
@@ -3934,6 +3968,48 @@ describe("Run Now admission", () => {
     );
     await waitForRun(f, "m-c1", "missed");
     expect(await routineSubmissions(f, "r1")).toHaveLength(1);
+  }, 60_000);
+
+  it("retries arming the expiry sweep when the arming read itself fails", async () => {
+    let failNext = false;
+    const f = await makeFixture({
+      minIntervalMinutes: 5,
+      reconcileIntervalMs: 100,
+      seams: {
+        afterManualSubmit: () => {
+          failNext = true;
+        },
+      },
+    });
+    await f.service.create(f.convId, {
+      name: "Paused later",
+      instruction: "Do it.",
+      rule: { kind: "every", minutes: 60 },
+    });
+    await f.service.pause(f.convId, "r1");
+    await say(f, "hold");
+    await waitFor(() => f.prompts.includes("hold"));
+
+    const snapshot = f.harness.snapshot.bind(f.harness);
+    let failures = 0;
+    vi.spyOn(f.harness, "snapshot").mockImplementation(((...args: Parameters<typeof snapshot>) => {
+      if (failNext) {
+        failNext = false;
+        failures += 1;
+        return Promise.reject(new Error("storage hiccup"));
+      }
+      return snapshot(...args);
+    }) as typeof snapshot);
+
+    expect(await f.service.runNow(f.convId, "r1", "c1")).toMatchObject({ ok: true });
+    expect(failures).toBe(1);
+
+    f.clock.advance(61 * 60_000);
+    await waitFor(
+      async () => (await routineSubmissions(f, "r1"))[0]?.status === "unanswered",
+      10_000,
+    );
+    await waitForRun(f, "m-c1", "missed");
   }, 60_000);
 
   it("replays a known client run id after the routine is done", async () => {
@@ -4005,8 +4081,11 @@ describe("the sweep's final rebuild", () => {
     await f.service.runNow(f.convId, "r2", "c2");
 
     // The sweep that withdraws the first run fails to re-arm for the second.
+    // Nothing in the test reads a snapshot until the failure happened, so the
+    // first snapshot after the withdrawal is the sweep's own final rebuild
+    // (its commits read through the transaction, not through snapshot()).
     let withdrawn = false;
-    let failed = false;
+    const rebuildFailed = makeGate();
     const abort = f.harness.abortSubmission.bind(f.harness);
     const snapshot = f.harness.snapshot.bind(f.harness);
     vi.spyOn(f.harness, "abortSubmission").mockImplementation(async (...args) => {
@@ -4015,16 +4094,16 @@ describe("the sweep's final rebuild", () => {
       return result;
     });
     vi.spyOn(f.harness, "snapshot").mockImplementation(((...args: Parameters<typeof snapshot>) => {
-      if (withdrawn && !failed) {
-        failed = true;
+      if (withdrawn && !rebuildFailed.released) {
+        rebuildFailed.release();
         return Promise.reject(new Error("storage hiccup"));
       }
       return snapshot(...args);
     }) as typeof snapshot);
 
     f.clock.advance(graceMs - 600 + 100); // only the first run is past its deadline
+    await within(rebuildFailed.promise, "the sweep's final rebuild");
     await waitForRun(f, "m-c1", "missed");
-    await waitFor(() => failed);
 
     f.clock.advance(graceMs);
     await waitFor(async () => (await routine(f, "r2")).runs[0]?.status === "missed");
@@ -4141,17 +4220,27 @@ describe("update and resume edge cases", () => {
       rule: { kind: "every", minutes: 0.02 },
     });
     if (!created.ok) throw new Error("create failed");
-    await within(entered.promise, "wake seam");
+    try {
+      await within(entered.promise, "wake seam");
+      const before = await routine(f, "r1");
 
-    const rename = f.service.update(f.convId, "r1", { name: "Renamed" });
-    await sleep(50);
-    hold.release();
-    expect(await within(rename, "rename")).toMatchObject({ ok: true });
+      const rename = f.service.update(f.convId, "r1", { name: "Renamed" });
+      // The fence is committed once the revision moved and a replacement task
+      // exists; only then may the old runner finish its wake.
+      await waitFor(async () => {
+        const current = await routine(f, "r1");
+        return current.revision > before.revision && current.taskId !== before.taskId;
+      });
+      hold.release();
+      expect(await within(rename, "rename")).toMatchObject({ ok: true });
 
-    // The replacement runner decides the slot (run or missed) instead of losing it.
-    await waitFor(async () =>
-      (await runs(f)).some((run) => run.id === `s-${created.value.nextAt}`),
-    );
+      // The replacement runner decides the slot (run or missed) instead of losing it.
+      await waitFor(async () =>
+        (await runs(f)).some((run) => run.id === `s-${created.value.nextAt}`),
+      );
+    } finally {
+      hold.release();
+    }
   }, 60_000);
 
   it("reports a paused one-off whose time passed as done when resumed", async () => {

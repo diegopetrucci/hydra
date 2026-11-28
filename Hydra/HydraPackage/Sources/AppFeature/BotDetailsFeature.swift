@@ -427,7 +427,7 @@ public struct BotDetailsFeature {
         case "bad_request":
             return "The daemon refused that request."
         case "done":
-            return "This routine has already run. Create a new one instead."
+            return "This routine is finished and won't run again. Create a new one instead."
         case "invalid":
             return "The daemon refused this routine."
         case "limit":

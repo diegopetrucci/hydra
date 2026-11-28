@@ -717,9 +717,13 @@ export class RoutineService {
       });
 
       if (missing) return failure("not_found", `Routine '${routineId}' not found.`);
-      if (finished || expired) {
-        return failure("done", `Routine '${routineId}' has already run and stays done.`);
+      if (expired) {
+        return failure(
+          "done",
+          `Routine '${routineId}' passed its time while paused, so it will not run and stays done.`,
+        );
       }
+      if (finished) return failure("done", `Routine '${routineId}' is done and cannot resume.`);
       return { ok: true, value: record! };
     });
   }
@@ -1777,6 +1781,9 @@ export class RoutineService {
         `[hydra-daemon] routines: arming the queued-run sweep failed for bot ` +
           `${String(convId)} (${describeError(error)})\n`,
       );
+      // With no timer left nothing would ever retry: a fallback sweep re-reads
+      // and re-arms through the bounded retry.  A valid timer is left alone.
+      if (!this.#timers.has(String(convId))) this.#armQueuedExpiry(convId, 0);
     }
   }
 

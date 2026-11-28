@@ -678,6 +678,10 @@ struct BotDetailsFeatureTests {
                 == "A run is already waiting."
         )
         #expect(
+            BotDetailsFeature.message(for: DaemonError(code: "done", message: "raw"))
+                == "This routine is finished and won't run again. Create a new one instead."
+        )
+        #expect(
             BotDetailsFeature.message(for: DaemonError(code: "limit", message: "raw"))
                 == "This bot already has as many routines as it can have (5)."
         )

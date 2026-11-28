@@ -532,17 +532,19 @@ public struct ChatFeature {
         // in the order the ledger made them.
         var isSteppingOverOwnEntry = isSendOfStreamingEntry(message, in: messages)
         var hasSteppedOverOwnEntry = false
-        return messages.firstIndex { existing in
+        let index = messages.firstIndex { existing in
             if isSteppingOverOwnEntry, existing.isStreamingBubble {
                 isSteppingOverOwnEntry = false
                 hasSteppedOverOwnEntry = true
                 return false
             }
+            if existing.transcriptEntryID == entryID { hasSteppedOverOwnEntry = true }
             guard let existingEntryID = existing.transcriptEntryID else {
                 // An accepted user turn not yet reconciled: the entry it will become is older
                 // than anything an arriving anchored item belongs to, so the item goes after it.
-                // Not past the bubble of the item's own entry, though: a turn sent after that
-                // reply is newer than the item's anchor, so the item stays above it.
+                // Not past the item's own entry, though: a turn after that entry's message
+                // (or its streaming bubble) is newer than the item's anchor, so the item
+                // stays above it.
                 if existing.isPendingUserTurn { return hasSteppedOverOwnEntry }
                 return !existing.isUnanchoredBotItem || existing.createdAt >= message.createdAt
             }
@@ -550,6 +552,15 @@ public struct ChatFeature {
                 ? existing.kindRank > message.kindRank
                 : existingEntryID > entryID
         } ?? messages.count
+        // The time tie rule above must not carry the item past transcript order: it never
+        // lands before a message of an older entry (or of its own entry, ranked no later).
+        let floor = messages.lastIndex { existing in
+            guard let existingEntryID = existing.transcriptEntryID else { return false }
+            return existingEntryID == entryID
+                ? existing.kindRank <= message.kindRank
+                : existingEntryID < entryID
+        }.map { $0 + 1 } ?? 0
+        return max(index, floor)
     }
 
     /// Whether this message is a send anchored to an assistant entry that is still streaming

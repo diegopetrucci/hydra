@@ -314,6 +314,42 @@ describe("fall-back one-off HH:MM with a half-hour shift", () => {
   });
 });
 
+describe("fall-back one-off HH:MM with a large shift", () => {
+  it("finds the second occurrence when the clock goes back more than 2 hours (Casey)", () => {
+    const previous = process.env.TZ;
+    process.env.TZ = "Antarctica/Casey";
+    try {
+      // Clocks go back 3 hours (+11 -> +08) in the early hours of 2023-03-09:
+      // 00:30 happens at 13:30Z (+11) and again at 16:30Z (+08).
+      expect(parseOnceAt("00:30", Date.UTC(2023, 2, 8, 14, 0))).toEqual({
+        ms: Date.UTC(2023, 2, 8, 16, 30),
+      });
+    } finally {
+      process.env.TZ = previous;
+    }
+  });
+});
+
+describe("every-rule anchors", () => {
+  it("returns no occurrence instead of spinning on a huge anchor", () => {
+    const rule: RoutineRule = { kind: "every", minutes: 5, anchor: -(300000 * 2 ** 86) };
+    expect(nextOccurrence(rule, 1_800_000_000_000)).toBeNull();
+  });
+
+  it("rejects out-of-range and fractional anchors", () => {
+    for (const anchor of [-(300000 * 2 ** 86), 1e15, 1234.5]) {
+      expect(validateRule({ kind: "every", minutes: 30, anchor }, 0, limits)).toHaveProperty(
+        "error",
+      );
+    }
+  });
+
+  it("rounds a fractional stored anchor to whole milliseconds", () => {
+    const rule: RoutineRule = { kind: "every", minutes: 5, anchor: 1000.5 };
+    expect(nextOccurrence(rule, 0)).toBe(1001);
+  });
+});
+
 describe("fractional-minute intervals", () => {
   it("returns whole-millisecond slots strictly after the reference", () => {
     const rule: RoutineRule = { kind: "every", minutes: 5.000003, anchor: 1_800_000_000_000 };
