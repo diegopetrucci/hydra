@@ -46,6 +46,8 @@ public struct MemoryFeature {
         public var forgettingIDs: Set<String> = []
         /// The entry whose Forget confirmation is showing.
         public var pendingForgetID: String?
+        /// Shared fields with a Clear request in flight.
+        public var clearingFields: Set<AboutYouField> = []
         /// The shared field whose Clear confirmation is showing.
         public var pendingClearField: AboutYouField?
 
@@ -93,7 +95,8 @@ public struct MemoryFeature {
         case _loadFailed(token: Int, message: String)
         case _forgotten(id: String)
         case _forgetFailed(id: String, message: String)
-        case _cleared(AboutYouField)
+        /// `clearedValue` is the text the user cleared, so a newer value is not hidden by this answer.
+        case _cleared(AboutYouField, clearedValue: String?)
         case _clearFailed(field: AboutYouField, message: String)
     }
 
@@ -125,6 +128,7 @@ public struct MemoryFeature {
 
         case .reconnected:
             state.forgettingIDs = []
+            state.clearingFields = []
             state.actionErrors = [:]
             state.aboutYouActionError = nil
             return startLoad(&state)
@@ -181,7 +185,7 @@ public struct MemoryFeature {
         // MARK: About you
 
         case .clearButtonTapped(let field):
-            guard state.aboutYou[field] != nil else { return .none }
+            guard state.aboutYou[field] != nil, !state.clearingFields.contains(field) else { return .none }
             state.pendingClearField = field
             state.aboutYouActionError = nil
             return .none
@@ -189,12 +193,15 @@ public struct MemoryFeature {
         case .clearConfirmedButtonTapped:
             guard let field = state.pendingClearField else { return .none }
             state.pendingClearField = nil
+            guard !state.clearingFields.contains(field) else { return .none }
+            state.clearingFields.insert(field)
             state.aboutYouActionError = nil
+            let clearedValue = state.aboutYou[field]
             let client = daemonClient
             return .run { send in
                 do {
                     _ = try await client.aboutYouClear(field)
-                    await send(._cleared(field))
+                    await send(._cleared(field, clearedValue: clearedValue))
                 } catch {
                     await send(._clearFailed(field: field, message: Self.message(for: error)))
                 }
@@ -237,14 +244,16 @@ public struct MemoryFeature {
             state.actionErrors[id] = message
             return .none
 
-        case ._cleared(let field):
+        case ._cleared(let field, let clearedValue):
+            state.clearingFields.remove(field)
             // Clear can answer after a newer about-you change has already put a fresh value on
-            // screen, so reload from the daemon rather than trusting this local nil.
-            state.aboutYou[field] = nil
+            // screen: only the value the user cleared goes, and the reload settles the rest.
+            if state.aboutYou[field] == clearedValue { state.aboutYou[field] = nil }
             state.aboutYouActionError = nil
             return startLoad(&state)
 
-        case ._clearFailed(_, let message):
+        case ._clearFailed(let field, let message):
+            state.clearingFields.remove(field)
             state.aboutYouActionError = message
             return .none
         }

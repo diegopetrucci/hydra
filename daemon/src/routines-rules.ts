@@ -90,7 +90,24 @@ export function parseOnceAt(at: string, nowMs: number): { ms: number } | { error
     const candidate = (dayOffset: number): Date =>
       new Date(now.getFullYear(), now.getMonth(), now.getDate() + dayOffset, h, m, 0, 0);
     let d = candidate(0);
-    if (d.getTime() <= nowMs) d = candidate(1);
+    if (d.getTime() <= nowMs) {
+      // DST fall-back repeats a local time; the first pass is behind us but the
+      // second may still be ahead today.
+      // The repeat is as far ahead as the clock went back, which is not always an
+      // hour (Lord Howe moves 30 minutes).
+      const shiftMin =
+        new Date(d.getTime() + 2 * 3_600_000).getTimezoneOffset() - d.getTimezoneOffset();
+      const second = new Date(d.getTime() + Math.max(shiftMin, 0) * 60_000);
+      if (
+        second.getTime() > nowMs &&
+        second.getDate() === d.getDate() &&
+        second.getHours() === h &&
+        second.getMinutes() === m
+      ) {
+        return { ms: second.getTime() };
+      }
+      d = candidate(1);
+    }
     // DST gap check: the chosen day has no such local time (clocks spring
     // forward), so the next occurrence must be rejected, not normalised.
     if (d.getHours() !== h || d.getMinutes() !== m) {
@@ -160,8 +177,12 @@ export function nextOccurrence(rule: RoutineRule, afterMs: number): number | nul
     const step = rule.minutes * 60_000;
     if (!(step > 0)) throw new Error("nextOccurrence: 'every' needs a positive interval");
     if (afterMs < rule.anchor) return rule.anchor;
-    const k = Math.floor((afterMs - rule.anchor) / step) + 1;
-    return rule.anchor + k * step;
+    // Slots are whole milliseconds; a fractional step must never yield a slot
+    // that is not strictly after `afterMs`.
+    let k = Math.floor((afterMs - rule.anchor) / step) + 1;
+    let slot = Math.ceil(rule.anchor + k * step);
+    while (slot <= afterMs) slot = Math.ceil(rule.anchor + ++k * step);
+    return slot;
   }
 
   if (rule.kind === "once") {

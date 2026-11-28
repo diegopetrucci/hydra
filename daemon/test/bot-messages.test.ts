@@ -99,6 +99,7 @@ import {
   isExchangeUnanswered,
   markerName,
   queuePlacementProblem,
+  stateRank,
 } from "../src/bot-messages.js";
 import type { ExchangeRecord, ExchangeSeams, ExchangeService } from "../src/bot-messages.js";
 import { CI_MARKER } from "../src/ci-watch.js";
@@ -489,6 +490,8 @@ interface FixtureOptions {
   sweepIntervalMs?: number;
   /** Injected ledger retention, so a test prunes with fewer exchanges. */
   maxKept?: number;
+  /** Injected clock, so a test moves past a deadline without waiting. */
+  now?: () => number;
   /** Install memory, routines, BOSSMAN's extension and the guard probe. */
   guards?: boolean;
   /** Connect a fake Sentry, for the connector test. */
@@ -519,6 +522,8 @@ interface FixtureOptions {
 interface Gate {
   readonly promise: Promise<void>;
   release(): void;
+  /** Set once the held turn saw its run being aborted. */
+  abortSeen: boolean;
 }
 
 function makeGate(): Gate {
@@ -528,6 +533,7 @@ function makeGate(): Gate {
   });
   return {
     promise,
+    abortSeen: false,
     release: (): void => {
       release();
     },
@@ -620,6 +626,8 @@ function turnText(context: TranscriptContext): string {
 /** One scripted turn: what it calls first, then what it answers — or what fails. */
 interface TurnSpec {
   calls?: CallSpec | CallSpec[];
+  /** Visible text the turn writes alongside its tool calls, before the answer. */
+  narration?: string;
   answer?: string;
   /** Make the turn fail with this upstream error, as a provider would. */
   error?: string;
@@ -654,8 +662,9 @@ function planTurns(
     }
     if (!afterTools && turn.calls !== undefined) {
       const calls = Array.isArray(turn.calls) ? turn.calls : [turn.calls];
+      const blocks = calls.map((call) => fauxToolCall(call.name, call.args));
       return fauxAssistantMessage(
-        calls.map((call) => fauxToolCall(call.name, call.args)),
+        turn.narration === undefined ? blocks : [fauxText(turn.narration), ...blocks],
         { stopReason: "toolUse" },
       );
     }
@@ -754,6 +763,7 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
     ...(options.deadlineMs === undefined ? {} : { deadlineMs: options.deadlineMs }),
     ...(options.sweepIntervalMs === undefined ? {} : { sweepIntervalMs: options.sweepIntervalMs }),
     ...(options.maxKept === undefined ? {} : { maxKept: options.maxKept }),
+    ...(options.now === undefined ? {} : { now: options.now }),
     ...(options.seams === undefined ? {} : { seams: options.seams }),
   });
   registry.install(messaging.extension);
@@ -778,7 +788,12 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
             name: "hold_chat",
             description: "Test-only: keep this turn busy until the test releases it.",
             parameters: { type: "object" as const, properties: {}, required: [] as string[] },
-            execute: async () => {
+            execute: async (_args, _api, context) => {
+              // Record the abort, so a test can tell the stop has reached this turn.
+              context.abortSignal?.addEventListener("abort", () => (hold.abortSeen = true), {
+                once: true,
+              });
+              if (context.abortSignal?.aborted === true) hold.abortSeen = true;
               await hold.promise;
               return { output: [{ type: "text" as const, text: "held" }] };
             },
@@ -881,15 +896,22 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
       return (res as unknown as { result: { id: string } }).result.id;
     },
     say: async (botId, text) => {
-      const before = completedCount(events);
-      await core.handleRequest({
+      // Count this bot's completions only: when two bots are sent to at once,
+      // the other one finishing must not satisfy this wait.
+      const completedFor = (): number =>
+        events.filter(
+          (e) => e.type === "event" && e.event === "message.completed" && e.botId === botId,
+        ).length;
+      const before = completedFor();
+      const response = await core.handleRequest({
         id: `send-${++seq}`,
         type: "bots.send",
         botId,
         text,
         clientMessageId: `cm-${seq}`,
       });
-      await waitFor(() => completedCount(events) > before, 60_000);
+      expect(response).toMatchObject({ type: "result" });
+      await waitFor(() => completedFor() > before, 60_000);
     },
     plan: (calls, reply = "done") => {
       const responder: FauxResponseFactory = (context) => {
@@ -915,10 +937,6 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
     },
   };
   return f;
-}
-
-function completedCount(events: ProtocolEvent[]): number {
-  return events.filter((e) => e.type === "event" && e.event === "message.completed").length;
 }
 
 async function allEntries(harness: Harness, botId: string): Promise<EntryRecord[]> {
@@ -1119,10 +1137,11 @@ async function stopBot(f: Fixture, botId: string): Promise<void> {
 }
 
 /** `bots.stop` that does not wait for the abort to finish, so a test can release a held turn. */
-async function stopBotWith(f: Fixture, botId: string, release: () => void): Promise<void> {
+async function stopBotWith(f: Fixture, botId: string, hold: Gate): Promise<void> {
   const stopping = stopBot(f, botId);
-  await sleep(100);
-  release();
+  // Release only once the stop has reached the held turn, not after a guess.
+  await waitFor(() => hold.abortSeen);
+  hold.release();
   await stopping;
 }
 
@@ -1177,6 +1196,19 @@ describe("message_bot in a turn the user started", () => {
     expect(await submissionStatus(f, b, exchange.requestId)).toBe("done");
   }, 30_000);
 
+  it("delivers by the id list_bots shows, even when the displayed name folds whitespace", async () => {
+    const f = await makeFixture();
+    const a = await f.createBot("Alice");
+    const b = await f.createBot("Release  Bot");
+    f.plan({ ask: { name: "message_bot", args: { id: b, message: "ship it" } } });
+
+    await f.say(a, "ask Release Bot to ship it");
+    const [result] = await f.waitForToolResults(a, 1);
+
+    expect(result!.isError).toBe(false);
+    expect((await f.exchanges())[0]).toMatchObject({ recipientId: b, message: "ship it" });
+  }, 30_000);
+
   it("waits for a busy recipient's turn instead of joining it", async () => {
     const f = await makeFixture();
     const a = await f.createBot("Alice");
@@ -1188,6 +1220,7 @@ describe("message_bot in a turn the user started", () => {
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
+    cleanup.push(async () => release?.());
     let held = false;
     const after: FauxResponseFactory = (context) => {
       const message = newestMessage(context);
@@ -1408,8 +1441,8 @@ describe("message_bot refusals", () => {
     await f.say(a, "ambiguous name");
     const third = (await f.waitForToolResults(a, 3))[2]!;
     expect(third.isError).toBe(true);
-    expect(third.text).toContain('several bots match "Ci": CI, ci');
-    expect(third.text).toContain("one of those exact names");
+    expect(third.text).toMatch(/several bots match "Ci": CI \[id \d+\], ci \[id \d+\]/);
+    expect(third.text).toContain("one of those ids");
 
     expect(await f.exchanges()).toHaveLength(0);
   }, 30_000);
@@ -1444,6 +1477,7 @@ describe("message_bot refusals", () => {
   it("refuses a fourth unanswered message, and frees a slot once one settles", async () => {
     const hold = makeGate();
     const f = await makeFixture({ hold });
+    cleanup.push(async () => hold.release());
     const a = await f.createBot("Alice");
     const b = await f.createBot("Bob");
     // Bob is busy, so every delivery queues and nothing settles: a slot is held.
@@ -1854,7 +1888,11 @@ describe("endings without an answer", () => {
       },
       // Narration and a tool round first; the final answer is the sentinel, which
       // leaves the sender nothing to relay.
-      "delivery:Alice": { calls: { name: "list_bots", args: {} }, answer: "NO_REPLY" },
+      "delivery:Alice": {
+        narration: "Let me check the other bots first.",
+        calls: { name: "list_bots", args: {} },
+        answer: "NO_REPLY",
+      },
     });
 
     await f.say(a, "ask Bob if anything is up");
@@ -1868,6 +1906,7 @@ describe("endings without an answer", () => {
     expect(exchange.report!.text).toBe("[Hydra no reply from Bob]\nBob had nothing to add.");
     // The narration never reached Alice: one notice, no reply.
     expect(await reportTexts(f, a)).toEqual([exchange.report!.text]);
+    expect(JSON.stringify(await history(f, a))).not.toContain("check the other bots");
   }, 120_000);
 
   it("gives a quiet notice when the bot's final answer has no visible text", async () => {
@@ -1947,7 +1986,7 @@ describe("endings without an answer", () => {
     expect((await onlyExchange(f)).state).toBe("submitted");
 
     // Stopping Bob withdraws his queued inputs and ends his held turn.
-    await stopBotWith(f, b, hold.release);
+    await stopBotWith(f, b, hold);
     await waitFor(async () => (await reportTexts(f, a)).length === 1, 90_000);
     await waitForState(f, "relayed", 90_000);
 
@@ -1964,8 +2003,10 @@ describe("endings without an answer", () => {
   }, 180_000);
 
   it("gives one notice, and forwards no answer, when a queued delivery expires", async () => {
+    // A controlled clock: the deadline passes only when the test moves it.
+    let clock = 0;
     const hold = makeGate();
-    const f = await makeFixture({ hold, deadlineMs: 400, sweepIntervalMs: 50 });
+    const f = await makeFixture({ hold, now: () => clock, deadlineMs: 1_000 });
     cleanup.push(async () => hold.release());
     const a = await f.createBot("Alice");
     const b = await f.createBot("Bob");
@@ -1990,6 +2031,8 @@ describe("endings without an answer", () => {
     expect(await submissionStatus(f, b, queued.requestId)).toBe("queued");
 
     // The sweep withdraws the input at its deadline, and Bob is told why.
+    clock = 5_000;
+    await f.service.reconcile();
     await waitFor(async () => (await reportTexts(f, a)).length === 1, 90_000);
     await waitForState(f, "relayed", 90_000);
     const expired = await onlyExchange(f);
@@ -2016,7 +2059,8 @@ describe("endings without an answer", () => {
 
   it("expires nothing whose delivery was already placed", async () => {
     const hold = makeGate();
-    const f = await makeFixture({ hold, deadlineMs: 100, sweepIntervalMs: 30 });
+    let clock = 0;
+    const f = await makeFixture({ hold, now: () => clock, deadlineMs: 1_000 });
     // Whatever the test gets to, teardown must never wait on the held turn.
     cleanup.push(async () => hold.release());
     const a = await f.createBot("Alice");
@@ -2032,9 +2076,11 @@ describe("endings without an answer", () => {
 
     await f.say(a, "ask Bob what changed");
     await waitFor(() => sawTool(f, b, "hold_chat"), 60_000);
-    // Past the deadline and several sweeps with the delivery placed: a placed
+    // Past the deadline, with a sweep run while the delivery is placed: a placed
     // input is work in progress, so only the answer can end it.
-    await sleep(400);
+    clock = 5_000;
+    await f.service.reconcile();
+    expect(await onlyExchange(f)).toMatchObject({ state: "submitted", reason: "" });
     hold.release();
     await waitFor(async () => (await reportTexts(f, a)).length === 1, 120_000);
     await waitForState(f, "relayed", 120_000);
@@ -2057,6 +2103,7 @@ describe("stopping the sender", () => {
     // queues behind it.  The abort ends the wait, so nothing has to release it.
     const work = makeGate();
     const f = await makeFixture({ hold });
+    cleanup.push(async () => hold.release());
     const a = await f.createBot("Alice");
     const b = await f.createBot("Bob");
     planTurns(f, {
@@ -2116,6 +2163,7 @@ describe("stopping the sender", () => {
   it("does not cancel the recipient's work", async () => {
     const hold = makeGate();
     const f = await makeFixture({ hold });
+    cleanup.push(async () => hold.release());
     const a = await f.createBot("Alice");
     const b = await f.createBot("Bob");
     planTurns(f, {
@@ -2358,7 +2406,7 @@ describe("stop attribution", () => {
     await waitFor(() => sawTool(f, b, "hold_chat"), 60_000);
     expect((await onlyExchange(f)).state).toBe("submitted");
 
-    await stopBotWith(f, b, hold.release);
+    await stopBotWith(f, b, hold);
     await waitForState(f, "relayed", 120_000);
 
     const exchange = await onlyExchange(f);
@@ -2866,7 +2914,7 @@ describe("bot-message items in history", () => {
     await waitFor(() => sawTool(f, b, "hold_chat"), 60_000);
     await f.say(a, "ask Bob what changed");
     await f.waitForToolResults(a, 1);
-    await stopBotWith(f, b, hold.release);
+    await stopBotWith(f, b, hold);
     await waitFor(async () => (await reportTexts(f, a)).length === 1, 90_000);
     await waitForState(f, "relayed", 90_000);
 
@@ -2881,8 +2929,9 @@ describe("bot-message items in history", () => {
   }, 180_000);
 
   it("gives an expired ending one status item", async () => {
+    let clock = 0;
     const hold = makeGate();
-    const f = await makeFixture({ hold, deadlineMs: 400, sweepIntervalMs: 50 });
+    const f = await makeFixture({ hold, now: () => clock, deadlineMs: 1_000 });
     cleanup.push(async () => hold.release());
     const a = await f.createBot("Alice");
     const b = await f.createBot("Bob");
@@ -2900,6 +2949,9 @@ describe("bot-message items in history", () => {
     await waitFor(() => sawTool(f, b, "hold_chat"), 60_000);
     await f.say(a, "ask Bob what changed");
     await f.waitForToolResults(a, 1);
+    expect((await onlyExchange(f)).state).toBe("submitted");
+    clock = 5_000;
+    await f.service.reconcile();
     await waitFor(async () => (await reportTexts(f, a)).length === 1, 90_000);
     await waitForState(f, "relayed", 90_000);
 
@@ -3552,4 +3604,219 @@ describe("history after the ledger is pruned", () => {
         .slice(0, 3),
     ).toEqual(["sent", "reply", "status"]);
   }, 300_000);
+});
+
+// ─── Sweep and ledger recovery ───────────────────────────────────────────────
+
+describe("the ledger's shape on migration", () => {
+  it("starts a ledger that omitted its exchanges with none, and reads unknown states as terminal", () => {
+    const migrate = ExchangesDoc.definition.migrate!;
+    expect(migrate({ nextId: 3 }, 3)).toMatchObject({ exchanges: {}, nextId: 3 });
+    expect(migrate({ nextId: 3 }, 4)).toMatchObject({ exchanges: {} });
+
+    // An inherited property's name is no more a state than any other unknown one.
+    const odd = migrate(
+      { nextId: 2, exchanges: { "1": { id: "1", state: "toString", createdAt: 5 } } },
+      2,
+    );
+    expect(odd.exchanges["1"]).toMatchObject({ state: "failed", reason: "model_error" });
+    expect(stateRank("toString" as ExchangeRecord["state"])).toBe(stateRank("relay_failed"));
+  });
+});
+
+/** Wrap a method of the harness, restoring nothing: each test owns its fixture. */
+function interceptHarness(
+  f: Fixture,
+  method: "snapshot" | "abortSubmission" | "conversation",
+  wrap: (original: (...args: unknown[]) => unknown, args: unknown[]) => unknown,
+): void {
+  const target = f.harness as unknown as Record<string, (...args: unknown[]) => unknown>;
+  const original = target[method]!.bind(f.harness);
+  target[method] = async (...args: unknown[]) => wrap(original, args);
+}
+
+describe("sweep and ledger recovery", () => {
+  it("keeps a refused delivery refused when the tool call replays", async () => {
+    const f = await makeFixture();
+    const a = await f.createBot("Alice");
+    const missing = "9999";
+
+    const first = await f.service.send(sendInput(a, missing));
+    expect(first).toMatchObject({ ok: false });
+    expect(await f.service.send(sendInput(a, missing))).toMatchObject({ ok: false });
+    expect(await f.exchanges()).toHaveLength(1);
+  }, 30_000);
+
+  it("settles a reservation nothing admitted once its deadline passes, on a normal sweep", async () => {
+    let clock = 1_000;
+    const f = await makeFixture({
+      now: () => clock,
+      deadlineMs: 1_000,
+      sweepIntervalMs: 30,
+      seams: {
+        beforeSubmit: () => {
+          throw new Error("crash before the input was admitted");
+        },
+      },
+    });
+    const a = await f.createBot("Alice");
+    const b = await f.createBot("Bob");
+    await expect(f.service.send(sendInput(a, b))).rejects.toThrow("crash before");
+    expect(await onlyExchange(f)).toMatchObject({ state: "reserved" });
+
+    clock += 5_000;
+    await f.service.reconcile();
+    await waitFor(async () => (await f.exchanges())[0]?.state !== "reserved", 30_000);
+    expect(await onlyExchange(f)).toMatchObject({ reason: "expired" });
+    expect(await deliveries(f, b)).toHaveLength(0);
+  }, 60_000);
+
+  it("reads the clock for each recovered reservation, not once before them all", async () => {
+    let clock = 0;
+    const f = await makeFixture({
+      now: () => clock,
+      deadlineMs: 1_000,
+      seams: {
+        beforeSubmit: () => {
+          throw new Error("crash before the input was admitted");
+        },
+      },
+    });
+    const a = await f.createBot("Alice");
+    const b = await f.createBot("Bob");
+    await expect(f.service.send(sendInput(a, b, "t1", "c1"))).rejects.toThrow("crash");
+    await expect(f.service.send(sendInput(a, b, "t2", "c2"))).rejects.toThrow("crash");
+    clock = 500;
+    // Admitting the first takes the clock past the second's deadline.
+    interceptHarness(f, "conversation", (original, args) => {
+      clock = 2_000;
+      return original(...args);
+    });
+    await f.service.recover();
+
+    const [, second] = await f.exchanges();
+    expect(second).toBeDefined();
+    expect(await submissionsFor(f, b, second!.requestId)).toHaveLength(0);
+  }, 60_000);
+
+  it("settles one exchange's failure without stranding the others", async () => {
+    let clock = 0;
+    const hold = makeGate();
+    const f = await makeFixture({ hold, now: () => clock, deadlineMs: 1_000 });
+    cleanup.push(async () => hold.release());
+    const a = await f.createBot("Alice");
+    const b = await f.createBot("Bob");
+    planTurns(f, { hold: { calls: { name: "hold_chat", args: {} } } });
+    await f.core.handleRequest({
+      id: "busy",
+      type: "bots.send",
+      botId: b,
+      text: "hold please",
+      clientMessageId: "cm-busy",
+    });
+    await waitFor(() => sawTool(f, b, "hold_chat"), 60_000);
+    await f.service.send(sendInput(a, b, "t1", "c1"));
+    await f.service.send(sendInput(a, b, "t2", "c2"));
+
+    let failures = 1;
+    interceptHarness(f, "abortSubmission", (original, args) => {
+      if (failures-- > 0) throw new Error("abort failed");
+      return original(...args);
+    });
+    clock = 5_000;
+    await f.service.reconcile();
+    const states = (await f.exchanges()).map((exchange) => exchange.reason);
+    expect(states).toContain("expired");
+  }, 90_000);
+
+  it("rearms the sweep after a pass whose ledger read failed", async () => {
+    const hold = makeGate();
+    const f = await makeFixture({ hold, deadlineMs: 400, sweepIntervalMs: 50 });
+    cleanup.push(async () => hold.release());
+    const a = await f.createBot("Alice");
+    const b = await f.createBot("Bob");
+    planTurns(f, { hold: { calls: { name: "hold_chat", args: {} } } });
+    await f.core.handleRequest({
+      id: "busy",
+      type: "bots.send",
+      botId: b,
+      text: "hold please",
+      clientMessageId: "cm-busy",
+    });
+    await waitFor(() => sawTool(f, b, "hold_chat"), 60_000);
+    await f.service.send(sendInput(a, b));
+
+    // The next two ledger reads fail: the sweep's pass, and the arming after it.
+    // Polled through the unwrapped original, so the test's own reads spend no failure.
+    const settle = f.harness.snapshot.bind(f.harness);
+    let failures = 2;
+    interceptHarness(f, "snapshot", (original, args) => {
+      if (failures-- > 0) throw new Error("ledger read failed");
+      return original(...args);
+    });
+    await waitFor(async () => {
+      const doc = await settle(ExchangesDoc, ctx).catch(() => undefined);
+      return Object.values(doc?.exchanges ?? {})[0]?.reason === "expired";
+    }, 30_000);
+  }, 90_000);
+
+  it("expires a delivery only when this sweep withdrew it", async () => {
+    let clock = 0;
+    const hold = makeGate();
+    const f = await makeFixture({ hold, now: () => clock, deadlineMs: 1_000 });
+    cleanup.push(async () => hold.release());
+    const a = await f.createBot("Alice");
+    const b = await f.createBot("Bob");
+    planTurns(f, { hold: { calls: { name: "hold_chat", args: {} } } });
+    await f.core.handleRequest({
+      id: "busy",
+      type: "bots.send",
+      botId: b,
+      text: "hold please",
+      clientMessageId: "cm-busy",
+    });
+    await waitFor(() => sawTool(f, b, "hold_chat"), 60_000);
+    await f.service.send(sendInput(a, b));
+
+    // Something else settled the input first, so the abort reports "settled".
+    interceptHarness(f, "abortSubmission", () => "settled");
+    clock = 5_000;
+    await f.service.reconcile();
+    expect(await onlyExchange(f)).toMatchObject({ state: "submitted", reason: "" });
+  }, 90_000);
+
+  it("looks up an exchange's entries only in the chat being rendered", async () => {
+    const lookups: string[] = [];
+    const inner = new MemoryStorage();
+    const storage = new Proxy(inner, {
+      get(target, property) {
+        const value = Reflect.get(target, property, target);
+        if (property !== "submissionByRequest") {
+          return typeof value === "function"
+            ? (value as (...args: unknown[]) => unknown).bind(target)
+            : value;
+        }
+        return (conversationId: unknown, ...rest: unknown[]) => {
+          lookups.push(String(conversationId));
+          return (value as (...args: unknown[]) => unknown).call(target, conversationId, ...rest);
+        };
+      },
+    }) as Storage;
+    const f = await makeFixture({ storage });
+    const a = await f.createBot("Alice");
+    const b = await f.createBot("Bob");
+    planTurns(f, {
+      ask: { calls: { name: "message_bot", args: { name: "Bob", message: "what changed?" } } },
+      "delivery:Alice": { answer: "Green." },
+      "reply:Bob": { answer: "Noted." },
+    });
+    await f.say(a, "ask Bob what changed");
+    await waitFor(async () => (await reportTexts(f, a)).length === 1, 120_000);
+    await waitForState(f, "relayed", 120_000);
+
+    lookups.length = 0;
+    await history(f, b);
+    // Bob's chat shows the delivery; the report's input sits in Alice's chat.
+    expect(lookups).not.toContain(a);
+  }, 180_000);
 });

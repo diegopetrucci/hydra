@@ -29,27 +29,65 @@ export interface LegacyCleanupResult {
   tasksAborted: number;
   /** Queued check-in inputs that were withdrawn. */
   submissionsWithdrawn: number;
+  /**
+   * Whether the cleanup could not finish: inspection failed, or an input or task
+   * could not be withdrawn, on every attempt.  The daemon still starts; the next
+   * start retries.
+   */
+  incomplete: boolean;
 }
+
+/** Passes over the old data before the cleanup gives up and reports `incomplete`. */
+const CLEANUP_ATTEMPTS = 3;
 
 /**
  * Withdraw queued legacy check-in inputs and abort every non-terminal legacy
- * task.  Best-effort and idempotent: a failure is logged, never fatal, because
- * the daemon must still start on old data.
+ * task.  Idempotent, and bounded: a failed pass is retried up to
+ * CLEANUP_ATTEMPTS times, then logged and reported as `incomplete` — never fatal,
+ * because the daemon must still start on old data.
  */
 export async function retireLegacyCheckins(
   harness: Harness,
   ctx: Context = BACKGROUND_CONTEXT,
+  /** Pause between attempts in ms; tests pass 0. */
+  retryDelayMs = 250,
 ): Promise<LegacyCleanupResult> {
-  const result: LegacyCleanupResult = { tasksAborted: 0, submissionsWithdrawn: 0 };
+  const result: LegacyCleanupResult = {
+    tasksAborted: 0,
+    submissionsWithdrawn: 0,
+    incomplete: true,
+  };
+
+  for (let attempt = 1; attempt <= CLEANUP_ATTEMPTS && result.incomplete; attempt += 1) {
+    if (attempt > 1 && retryDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+    }
+    result.incomplete = !(await cleanupPass(harness, ctx, result));
+  }
+  if (result.incomplete) {
+    process.stderr.write(
+      "[hydra-daemon] legacy check-in cleanup incomplete; it will be retried at the next start\n",
+    );
+  }
+  return result;
+}
+
+/** One pass; true when nothing failed. */
+async function cleanupPass(
+  harness: Harness,
+  ctx: Context,
+  result: LegacyCleanupResult,
+): Promise<boolean> {
+  let clean = true;
 
   let inspection;
   try {
     inspection = await harness.inspect(ctx);
   } catch (error) {
     process.stderr.write(
-      `[hydra-daemon] legacy check-in cleanup skipped (${describeError(error)})\n`,
+      `[hydra-daemon] legacy check-in cleanup could not inspect (${describeError(error)})\n`,
     );
-    return result;
+    return false;
   }
 
   for (const submission of inspection.submissions) {
@@ -64,6 +102,7 @@ export async function retireLegacyCheckins(
       );
       if (withdrawn === "aborted") result.submissionsWithdrawn += 1;
     } catch (error) {
+      clean = false;
       process.stderr.write(
         `[hydra-daemon] legacy check-in input ${String(submission.id)} not withdrawn (${describeError(error)})\n`,
       );
@@ -76,11 +115,12 @@ export async function retireLegacyCheckins(
       await harness.abortTask(task.record.id, ctx);
       result.tasksAborted += 1;
     } catch (error) {
+      clean = false;
       process.stderr.write(
         `[hydra-daemon] legacy check-in task ${String(task.record.id)} not aborted (${describeError(error)})\n`,
       );
     }
   }
 
-  return result;
+  return clean;
 }

@@ -691,7 +691,16 @@ export class DaemonCore {
    */
   private async submitIntro(conv: Conversation, name: string): Promise<void> {
     if (!this.enableIntro) return;
-    if (await this.introSubmitted(conv)) return;
+    // Optional work after the bot is committed: a failed lookup must not turn
+    // bots.create into an error (a retry would create a second bot).
+    try {
+      if (await this.introSubmitted(conv)) return;
+    } catch (e: unknown) {
+      process.stderr.write(
+        `[hydra-daemon] intro lookup failed (${describeError(e)}), skipping intro\n`,
+      );
+      return;
+    }
 
     const provider = this.botsCache.get(String(conv.id))?.provider || this.botModel.provider;
     const auth = await this.piModels.getAuth(provider).catch(() => undefined);

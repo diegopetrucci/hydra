@@ -40,6 +40,9 @@ public struct BotDetailsFeature {
         public var settingActiveIDs: Set<String> = []
         /// Routines with a Run Now request in flight.
         public var runNowIDs: Set<String> = []
+        /// The idempotency key of a Run Now whose outcome is unknown (the daemon may have
+        /// admitted it before the connection dropped); the next tap retries with it.
+        public var runNowKeys: [String: String] = [:]
         /// The routine whose delete confirmation is showing.
         public var pendingDeleteID: String?
         /// The composer text waiting on the "replace your draft?" confirmation.
@@ -107,7 +110,7 @@ public struct BotDetailsFeature {
         case _setActiveLoaded(Routine)
         case _setActiveFailed(id: String, previousActive: Bool, message: String)
         case _runNowFinished(id: String, result: RoutineRunNowResult)
-        case _runNowFailed(id: String, message: String)
+        case _runNowFailed(id: String, message: String, isDefinitive: Bool)
         case _deleted(id: String)
         case _deleteFailed(id: String, message: String)
 
@@ -222,8 +225,10 @@ public struct BotDetailsFeature {
 
         case .runNowButtonTapped(let id):
             guard state.routines[id: id] != nil, !state.runNowIDs.contains(id) else { return .none }
-            // A fresh key for every tap: the daemon dedupes on it, so a retry must not reuse one.
-            let clientRunID = uuid().uuidString
+            // A fresh key for every new run. After a failure with an unknown outcome the daemon
+            // dedupes on the key, so the retry reuses it rather than starting a second run.
+            let clientRunID = state.runNowKeys[id] ?? uuid().uuidString
+            state.runNowKeys[id] = clientRunID
             let botID = state.botID
             let client = daemonClient
             state.runNowIDs.insert(id)
@@ -233,7 +238,13 @@ public struct BotDetailsFeature {
                     let result = try await client.routinesRunNow(botID, id, clientRunID)
                     await send(._runNowFinished(id: id, result: result))
                 } catch {
-                    await send(._runNowFailed(id: id, message: Self.message(for: error)))
+                    await send(
+                        ._runNowFailed(
+                            id: id,
+                            message: Self.message(for: error),
+                            isDefinitive: Self.isDefinitiveRejection(error)
+                        )
+                    )
                 }
             }
 
@@ -285,7 +296,18 @@ public struct BotDetailsFeature {
             guard token == state.loadToken else { return .none }
             state.isLoading = false
             state.loadErrorMessage = nil
-            state.routines = IdentifiedArray(uniqueElements: routines)
+            // A routine with a pause/resume in flight keeps the value shown for it: the list
+            // may predate the tap, and the daemon's answer is what settles it.
+            let shown = state.routines
+            state.routines = IdentifiedArray(
+                uniqueElements: routines.map { routine in
+                    var routine = routine
+                    if state.settingActiveIDs.contains(routine.id), let current = shown[id: routine.id] {
+                        routine.active = current.active
+                    }
+                    return routine
+                }
+            )
             return .none
 
         case ._loadFailed(let token, let message):
@@ -308,14 +330,16 @@ public struct BotDetailsFeature {
 
         case ._runNowFinished(let id, let result):
             state.runNowIDs.remove(id)
+            state.runNowKeys[id] = nil
             // `missed` means the daemon never placed the run; the list has nothing to show.
             if result.status == .missed {
                 state.actionErrors[id] = "That run couldn't start. Try Run Now again."
             }
             return .none
 
-        case ._runNowFailed(let id, let message):
+        case ._runNowFailed(let id, let message, let isDefinitive):
             state.runNowIDs.remove(id)
+            if isDefinitive { state.runNowKeys[id] = nil }
             state.actionErrors[id] = message
             return .none
 
@@ -383,6 +407,15 @@ public struct BotDetailsFeature {
             return .none
         }
         return .send(.delegate(.prefillComposer(text)))
+    }
+
+    /// Whether the daemon refused the request before admitting it. Only these codes are
+    /// known to have started no run; anything else (a dropped connection, an exit, an
+    /// `internal_error` after admission) leaves it unknown, so a retry must reuse its key.
+    static func isDefinitiveRejection(_ error: Error) -> Bool {
+        guard let daemonError = error as? DaemonError else { return false }
+        return ["already_queued", "bad_request", "done", "invalid", "limit", "not_found", "unavailable"]
+            .contains(daemonError.code)
     }
 
     /// Friendly text for the error codes the routine commands return; otherwise the daemon's own.
@@ -529,7 +562,8 @@ private struct RoutinesSectionView: View {
             ForEach($store.routines.sending(\.routinesUpdated), id: \.id) { $routine in
                 RoutineRowView(
                     routine: $routine,
-                    isBusy: store.settingActiveIDs.contains(routine.id)
+                    isBusy: store.settingActiveIDs.contains(routine.id),
+                    errorMessage: store.actionErrors[routine.id]
                 ) {
                     store.send(.routineSelected(routine.id))
                 }
@@ -580,6 +614,7 @@ struct LoadFailureView: View {
 private struct RoutineRowView: View {
     @Binding var routine: Routine
     let isBusy: Bool
+    let errorMessage: String?
     let detailsTapped: () -> Void
 
     var body: some View {
@@ -595,6 +630,12 @@ private struct RoutineRowView: View {
                     Text(RoutineCopy.stateLabel(for: routine))
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    // A rejected pause or resume: the switch has moved back, so say why.
+                    if let errorMessage {
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(.rect)

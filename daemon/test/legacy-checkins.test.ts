@@ -34,7 +34,7 @@ import { DaemonCore } from "../src/daemon-core.js";
 import { ROUTINE_MARKER } from "../src/routines-prompt.js";
 import { createRoutinesExtension } from "../src/routines.js";
 import type { RoutineService } from "../src/routines.js";
-import { LEGACY_CHECKIN_TASK_KIND } from "../src/legacy-checkins.js";
+import { LEGACY_CHECKIN_TASK_KIND, retireLegacyCheckins } from "../src/legacy-checkins.js";
 import type { ProtocolEvent } from "../src/protocol.js";
 
 const ctx = BACKGROUND_CONTEXT;
@@ -283,72 +283,145 @@ describe("old schedules data", () => {
       legacy: true,
       holdForever: true,
     });
-    old.harness.resume();
-    const checkIn = await createLegacyCheckIn(old);
+    let oldClosed = false;
+    let fresh: Opened | undefined;
+    try {
+      old.harness.resume();
+      const checkIn = await createLegacyCheckIn(old);
 
-    // A busy chat with a check-in queued behind the running turn.
-    await old.core.handleRequest({
-      id: "hold",
-      type: "bots.send",
-      botId: old.botId,
-      text: "hold",
-      clientMessageId: "cm-hold",
-    });
-    const conversation = await old.harness.conversation(old.convId, ctx);
-    if (!conversation) throw new Error("conversation missing");
-    const queued = await conversation.submit(
-      {
-        type: "input",
-        content: "[Hydra check-in] Schedule #1 is due.",
-        requestId: "hydra-checkin-1-1",
-        whenBusy: "followUp",
-      },
-      ctx,
-    );
-    expect((await queued.status(ctx)).status).toBe("queued");
+      // A busy chat with a check-in queued behind the running turn.
+      await old.core.handleRequest({
+        id: "hold",
+        type: "bots.send",
+        botId: old.botId,
+        text: "hold",
+        clientMessageId: "cm-hold",
+      });
+      const conversation = await old.harness.conversation(old.convId, ctx);
+      if (!conversation) throw new Error("conversation missing");
+      const queued = await conversation.submit(
+        {
+          type: "input",
+          content: "[Hydra check-in] Schedule #1 is due.",
+          requestId: "hydra-checkin-1-1",
+          whenBusy: "followUp",
+        },
+        ctx,
+      );
+      expect((await queued.status(ctx)).status).toBe("queued");
 
-    await old.close();
+      await old.close();
+      oldClosed = true;
 
-    // ── The routines build opens the same store ────────────────────────────
-    const fresh = await open({
-      storage: await openNodeSqliteStorage(dbPath),
-      botId: old.botId,
-      legacy: false,
-    });
+      // ── The routines build opens the same store ────────────────────────────
+      fresh = await open({
+        storage: await openNodeSqliteStorage(dbPath),
+        botId: old.botId,
+        legacy: false,
+      });
+      const opened = fresh;
 
-    // The check-in task was aborted instead of resuming as a missing definition.
-    const settled = await fresh.harness.getTask(checkIn, ctx);
-    expect(settled?.state.status).toBe("terminal");
+      // The check-in task was aborted instead of resuming as a missing definition.
+      const settled = await opened.harness.getTask(checkIn, ctx);
+      expect(settled?.state.status).toBe("terminal");
+      // Settled as an orphan (its definition is gone), not run to a result.
+      expect(settled?.state).toMatchObject({
+        outcome: { status: "orphaned", reason: "missing_task" },
+      });
 
-    // The queued check-in input was withdrawn, never placed.
-    const all = await fresh.storage.scanSubmissions(
-      { conversationId: fresh.convId },
-      100,
-      undefined,
-      ctx,
-    );
-    const checkInInputs = all.items.filter((item) => item.requestId?.startsWith("hydra-checkin-"));
-    expect(checkInInputs).toHaveLength(1);
-    expect(checkInInputs[0]).toMatchObject({ status: "unanswered", reason: "aborted" });
+      // The queued check-in input was withdrawn, never placed.
+      const all = await opened.storage.scanSubmissions(
+        { conversationId: opened.convId },
+        100,
+        undefined,
+        ctx,
+      );
+      const checkInInputs = all.items.filter((item) =>
+        item.requestId?.startsWith("hydra-checkin-"),
+      );
+      expect(checkInInputs).toHaveLength(1);
+      expect(checkInInputs[0]).toMatchObject({ status: "unanswered", reason: "aborted" });
 
-    // The daemon works on the migrated store: messages are answered…
-    await fresh.core.handleRequest({
-      id: "hello",
-      type: "bots.send",
-      botId: fresh.botId,
-      text: "still there?",
-      clientMessageId: "cm-hello",
-    });
-    await waitFor(() => fresh.prompts.includes("still there?"));
-    expect(fresh.prompts.some((text) => text.includes("[Hydra check-in]"))).toBe(false);
+      // The daemon works on the migrated store: messages are answered…
+      await opened.core.handleRequest({
+        id: "hello",
+        type: "bots.send",
+        botId: opened.botId,
+        text: "still there?",
+        clientMessageId: "cm-hello",
+      });
+      await waitFor(async () => {
+        const submissions = await opened.storage.scanSubmissions(
+          { conversationId: opened.convId },
+          100,
+          undefined,
+          ctx,
+        );
+        return submissions.items.some(
+          (item) => item.requestId === "cm-hello" && item.status === "done",
+        );
+      });
+      expect(opened.prompts).toContain("still there?");
+      expect(opened.prompts.some((text) => text.includes("[Hydra check-in]"))).toBe(false);
 
-    // …and routines run.
-    const created = await fresh.service!.create(fresh.convId, {
-      name: "After upgrade",
-      instruction: "Do it.",
-      rule: { kind: "every", minutes: 0.02 },
-    });
-    expect(created.ok).toBe(true);
-    await waitFor(() => fresh.prompts.some((text) => text.startsWith(ROUTINE_MARKER)));
+      // …and routines run.
+      const created = await opened.service!.create(opened.convId, {
+        name: "After upgrade",
+        instruction: "Do it.",
+        rule: { kind: "every", minutes: 0.02 },
+      });
+      expect(created.ok).toBe(true);
+      await waitFor(() => opened.prompts.some((text) => text.startsWith(ROUTINE_MARKER)));
+    } finally {
+      // Every opened fixture is closed on every exit path, before the directory goes.
+      if (!oldClosed) await old.close();
+      await fresh?.close();
+    }
   }, 90_000);
+});
+
+describe("retireLegacyCheckins failures", () => {
+  const queuedInput = {
+    id: "s1",
+    conversationId: 1,
+    type: "input",
+    status: "queued",
+    requestId: "hydra-checkin-1-1",
+  };
+
+  it("retries a failed inspection and reports success once it works", async () => {
+    let calls = 0;
+    const harness = {
+      inspect: async () => {
+        calls += 1;
+        if (calls === 1) throw new Error("db busy");
+        return { submissions: [queuedInput], tasks: [] };
+      },
+      abortSubmission: async () => "aborted",
+    } as unknown as HarnessType;
+    const result = await retireLegacyCheckins(harness, ctx, 0);
+    expect(calls).toBe(2);
+    expect(result).toEqual({ tasksAborted: 0, submissionsWithdrawn: 1, incomplete: false });
+  });
+
+  it("reports incomplete, without throwing, when inspection or a withdrawal keeps failing", async () => {
+    const inspectFails = {
+      inspect: async () => {
+        throw new Error("db gone");
+      },
+    } as unknown as HarnessType;
+    expect((await retireLegacyCheckins(inspectFails, ctx, 0)).incomplete).toBe(true);
+
+    let aborts = 0;
+    const abortFails = {
+      inspect: async () => ({ submissions: [queuedInput], tasks: [] }),
+      abortSubmission: async () => {
+        aborts += 1;
+        throw new Error("nope");
+      },
+    } as unknown as HarnessType;
+    const result = await retireLegacyCheckins(abortFails, ctx, 0);
+    expect(result.incomplete).toBe(true);
+    expect(aborts).toBe(3);
+  });
 });

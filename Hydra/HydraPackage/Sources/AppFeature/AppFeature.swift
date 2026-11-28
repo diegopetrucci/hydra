@@ -256,12 +256,8 @@ public struct AppFeature {
             // row, or a tapped notification) closes it rather than leaving another
             // bot's routines on screen and able to pre-fill this bot's composer.
             state.botDetails = nil
-            if let id = botID, let bot = state.bots[id: id] {
-                state.chat = ChatFeature.State(botID: id, botName: bot.name)
-                // Clear unread if app is active
-                if state.isAppActive {
-                    state.unreadCounts[id] = nil
-                }
+            if let id = botID, state.bots[id: id] != nil {
+                openChat(for: id, into: &state)
             } else {
                 state.chat = nil
             }
@@ -591,7 +587,24 @@ public struct AppFeature {
     /// Opens the main bot's chat when nothing is selected yet, so launching the app
     /// lands in `BOSSMAN`. A selection that already exists — a sidebar click, a newly
     /// created bot, a tapped notification — is never replaced.
+    /// Opens the chat for a bot in the roster, starting from the activity the sidebar already shows.
+    private func openChat(for id: String, into state: inout State) {
+        guard let bot = state.bots[id: id] else { return }
+        var chat = ChatFeature.State(botID: id, botName: bot.name)
+        chat.activity = state.botActivities[id] ?? .idle
+        state.chat = chat
+        // Clear unread if app is active
+        if state.isAppActive {
+            state.unreadCounts[id] = nil
+        }
+    }
+
     private func selectMainBotIfNoneSelected(into state: inout State) -> Effect<Action> {
+        // A selection recorded before the roster arrived (a tapped notification) has no chat yet.
+        if let id = state.selectedBotID {
+            if state.chat == nil { openChat(for: id, into: &state) }
+            return .none
+        }
         guard state.selectedBotID == nil,
               let mainBot = state.bots.first(where: { $0.isPrimary })
         else { return .none }

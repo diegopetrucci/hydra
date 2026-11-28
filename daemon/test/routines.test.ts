@@ -45,7 +45,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
   Harness,
@@ -486,6 +486,9 @@ describe("a scheduled run", () => {
     await waitFor(() => f.prompts.some((text) => text.startsWith(ROUTINE_MARKER)));
     // The model answers "noted", so the run settles as a reply.
     await waitFor(async () => (await routine(f, "r1")).runs[0]?.status === "replied");
+    // Fence the scheduler: a valid second slot (every 1.2 seconds) must not be
+    // admitted on a slow worker before the counts below are read.
+    f.service.stop();
 
     const recorded = await routine(f, "r1");
     expect(recorded.active).toBe(true);
@@ -625,7 +628,7 @@ describe("restart", () => {
     const created = await fixture.service.create(fixture.convId, {
       name: "Boundary",
       instruction: "Do the boundary thing.",
-      rule: { kind: "every", minutes: 0.02 },
+      rule: { kind: "every", minutes: 0.1 },
     });
     if (!created.ok) throw new Error("create failed");
     const slot = created.value.nextAt;
@@ -634,10 +637,9 @@ describe("restart", () => {
     expect(submissionIdAtCrash).toBe(0);
     await closing!;
 
-    // Five minutes later the slot is far past its next one: a re-decision would
-    // record a missed run, so only a replay of the stored payload can submit.
-    clock.advance(5 * 60_000);
-
+    // Restarted inside the slot's window: the stored payload is replayed as it
+    // was, not rebuilt.  (An expired payload is refused; see "a replayed
+    // dispatch that is out of its window".)
     const resumed = await makeFixture({
       storage: await openNodeSqliteStorage(dbPath),
       clock,
@@ -650,14 +652,12 @@ describe("restart", () => {
     expect(submissions).toHaveLength(1);
     expect(submissions[0]!.requestId).toBe(seen[0]!.requestId);
 
-    // Exactly one dispatched run: the replayed payload.  The slots that passed
-    // while the daemon was down are recorded as missed, never as runs.
+    // Exactly one dispatched run: the replayed payload.
     const recorded = await routine(resumed, "r1");
     const dispatched = recorded.runs.filter((run) => run.requestId !== "");
     expect(dispatched).toHaveLength(1);
     expect(dispatched[0]).toMatchObject({ id: seen[0]!.runId, scheduledAt: slot });
     expect(dispatched[0]!.submissionId).toBe(Number(submissions[0]!.id));
-    expect(recorded.runs.filter((run) => run.status === "missed").length).toBeGreaterThan(0);
     expect(recorded.nextAt).toBeGreaterThan(clock.now());
 
     // The prompt is the one committed before the crash: the original "now",
@@ -665,7 +665,6 @@ describe("restart", () => {
     await waitFor(() => resumed.prompts.some((text) => text.startsWith(ROUTINE_MARKER)));
     const prompt = resumed.prompts.find((text) => text.startsWith(ROUTINE_MARKER))!;
     expect(prompt).toContain(`It's now ${fmtLocalTime(seen[0]!.at)}`);
-    expect(prompt).not.toContain(`It's now ${fmtLocalTime(clock.now())}`);
   }, 90_000);
 });
 
@@ -1091,11 +1090,16 @@ describe("busy chat", () => {
     await f.service.create(f.convId, {
       name: "Busy",
       instruction: "Do it.",
-      rule: { kind: "every", minutes: 0.02 },
+      rule: { kind: "every", minutes: 0.1 },
     });
 
     await say(f, "hold");
     await waitFor(async () => (await routineSubmissions(f, "r1")).length === 1);
+    // The expiry sweep fires at the same instant as the next wake (the first
+    // run's cutoff is the next slot) and would race it.  This test is about the
+    // wake's own busy rule, so stop the sweep; the 6 s interval leaves ample
+    // margin to do so before that slot.
+    f.service.stop();
     const firstSlot = (await routine(f, "r1")).runs[0]!.scheduledAt;
 
     await waitFor(async () => (await routine(f, "r1")).runs.length >= 2);
@@ -1443,7 +1447,7 @@ describe("locking", () => {
 // ─── (j) crashes on the mutation boundaries ────────────────────────────────
 
 describe("crash recovery", () => {
-  it("never submits a checkpointed dispatch after a crash between the fence and the abort", async () => {
+  it("never submits an orphaned dispatch checkpoint left behind by a paused routine's stale runner", async () => {
     const tmpDir = await mkdtemp(join(tmpdir(), "hydra-routines-"));
     _tmpDirs.push(tmpDir);
     const dbPath = join(tmpDir, "harness.sqlite");
@@ -1452,16 +1456,19 @@ describe("crash recovery", () => {
     let fixture: Fixture | undefined;
     let closing: Promise<void> | undefined;
     let crashed = false;
+    let fired = false;
 
     fixture = await makeFixture({
       storage: await openNodeSqliteStorage(dbPath),
       clock,
       seams: {
         beforeDispatchSubmit: async () => {
-          if (crashed) return;
-          crashed = true;
-          // Exactly what pause commits, then a crash before the abort: the
-          // stale runner is still live and its dispatch checkpoint is durable.
+          if (fired) return;
+          fired = true;
+          // The routine's paused state (active flag, task id, revision) without
+          // a recorded cancellation intent: this covers recovery of an orphaned
+          // checkpoint whose stale runner is still live, not the pause fence
+          // itself (see the withdrawal crash tests for that).
           await commitDoc(fixture!, (doc) => {
             const routineRecord = doc.routines["r1"]!;
             routineRecord.active = false;
@@ -1472,6 +1479,7 @@ describe("crash recovery", () => {
           });
           fixture!.service.stop();
           closing = fixture!.harness.close(ctx);
+          crashed = true;
           await sleep(50);
         },
       },
@@ -1520,6 +1528,7 @@ describe("crash recovery", () => {
     let fixture: Fixture | undefined;
     let closing: Promise<void> | undefined;
     let crashed = false;
+    let fired = false;
     let submissionIdAtCrash = -1;
     let promptAtCrash = "";
     let taskIdAtCrash = 0;
@@ -1529,8 +1538,8 @@ describe("crash recovery", () => {
       clock,
       seams: {
         afterDispatchSubmit: async () => {
-          if (crashed) return;
-          crashed = true;
+          if (fired) return;
+          fired = true;
           const doc = await fixture!.harness.snapshot(RoutinesDoc, fixture!.convId, ctx);
           submissionIdAtCrash = doc?.routines["r1"]?.runs[0]?.submissionId ?? -1;
           const task = await fixture!.harness.getTask(taskIdAtCrash as never, ctx);
@@ -1538,6 +1547,7 @@ describe("crash recovery", () => {
           promptAtCrash = checkpoint?.prompt ?? "";
           fixture!.service.stop();
           closing = fixture!.harness.close(ctx);
+          crashed = true;
           await sleep(50);
         },
       },
@@ -1594,6 +1604,7 @@ describe("crash recovery", () => {
     let fixture: Fixture | undefined;
     let closing: Promise<void> | undefined;
     let crashed = false;
+    let fired = false;
 
     fixture = await makeFixture({
       storage: await openNodeSqliteStorage(dbPath),
@@ -1601,10 +1612,11 @@ describe("crash recovery", () => {
       minIntervalMinutes: 5,
       seams: {
         beforeManualSubmit: async () => {
-          if (crashed) return;
-          crashed = true;
+          if (fired) return;
+          fired = true;
           fixture!.service.stop();
           closing = fixture!.harness.close(ctx);
+          crashed = true;
           await sleep(50);
         },
       },
@@ -1958,7 +1970,10 @@ describe("late wake", () => {
     _tmpDirs.push(tmpDir);
     const dbPath = join(tmpDir, "harness.sqlite");
     const clock = makeClock();
-    const graceMs = 10_000;
+    // Generous budgets: the clock keeps running in real time during setup and
+    // restart, so the intended offsets must survive tens of seconds of drift.
+    const graceMs = 60_000;
+    const budgetMs = 30_000;
 
     const first = await makeFixture({
       storage: await openNodeSqliteStorage(dbPath),
@@ -1968,8 +1983,8 @@ describe("late wake", () => {
       holdInGeneration: true,
     });
 
-    const boundary = Math.ceil((clock.now() + 1_000) / 60_000) * 60_000;
-    clock.set(boundary - 1_000);
+    const boundary = Math.ceil((clock.now() + budgetMs) / 60_000) * 60_000 + 60_000;
+    clock.set(boundary - budgetMs);
 
     // One hold runs, a second waits behind it, so the chat is busy again the
     // moment the daemon comes back.
@@ -1989,8 +2004,8 @@ describe("late wake", () => {
     first.service.stop();
     await first.harness.close(ctx);
 
-    // Nine seconds late, still inside the ten-second window.
-    clock.set(boundary + graceMs - 1_000);
+    // Late, but still inside the window.
+    clock.set(boundary + graceMs - budgetMs);
     const seam = makeGate();
     const second = await makeFixture({
       storage: await openNodeSqliteStorage(dbPath),
@@ -2890,6 +2905,7 @@ describe("run outcomes", () => {
     let fixture: Fixture | undefined;
     let closing: Promise<void> | undefined;
     let crashed = false;
+    let fired = false;
     let recordAtCrash: { status: string; startedAt: number; finishedAt: number } | undefined;
     let submissionAtCrash: string | undefined;
 
@@ -2901,8 +2917,8 @@ describe("run outcomes", () => {
         // Stand in for the process dying between the answer's commit and the
         // commit that records the run's outcome.
         beforeOutcomeCommit: async ({ requestId, status }) => {
-          if (crashed || status !== "done") return;
-          crashed = true;
+          if (fired || status !== "done") return;
+          fired = true;
           const doc = await fixture!.harness.snapshot(RoutinesDoc, fixture!.convId, ctx);
           const run = doc?.routines["r1"]?.runs[0];
           recordAtCrash = run
@@ -2915,6 +2931,7 @@ describe("run outcomes", () => {
           submissionAtCrash = record?.status;
           fixture!.service.stop();
           closing = fixture!.harness.close(ctx);
+          crashed = true;
           await sleep(50);
         },
       },
@@ -3508,6 +3525,13 @@ describe("routines protocol commands", () => {
       rule: { kind: "every", minutes: 30 },
     });
     if (!theirs.ok) throw new Error("create failed");
+    // A second routine whose id ("r2") the requesting bot does not have.
+    const theirsToo = await f.service.create(Number(otherId) as ConversationId, {
+      name: "Theirs too",
+      instruction: "Also not yours.",
+      rule: { kind: "every", minutes: 30 },
+    });
+    if (!theirsToo.ok) throw new Error("create failed");
 
     // Pause, twice: the second is a successful no-op.
     const paused = resultOf<{ routine: { active: boolean; nextAt: string | null } }>(
@@ -3570,6 +3594,12 @@ describe("routines protocol commands", () => {
     );
     expect(otherList.routines.map((routine) => [routine.id, routine.name])).toEqual([
       ["r1", "Theirs"],
+      ["r2", "Theirs too"],
+    ]);
+    // The rejected request left the other bot's r2 running.
+    expect((await f.service.list(Number(otherId) as ConversationId)).map((r) => r.active)).toEqual([
+      true,
+      true,
     ]);
     // ...and this bot's own routine is still there.
     expect((await f.service.list(f.convId)).map((routine) => routine.name)).toEqual(["Mine"]);
@@ -3584,6 +3614,10 @@ describe("routines protocol commands", () => {
     });
     if (!created.ok) throw new Error("create failed");
 
+    // A held human turn keeps the chat busy, so the manual run has to queue.
+    await say(f, "hold");
+    await waitFor(() => f.prompts.includes("hold"));
+
     const first = resultOf<{ runId: string; status: string }>(
       await call(f, {
         id: "r1",
@@ -3594,7 +3628,7 @@ describe("routines protocol commands", () => {
       }),
     );
     expect(first.runId).toBe("m-client-1");
-    expect(["running", "queued", "done"]).toContain(first.status);
+    expect(first.status).toBe("queued");
 
     // The same key never admits a second input.
     const retry = resultOf<{ runId: string; status: string }>(
@@ -3625,9 +3659,9 @@ describe("routines protocol commands", () => {
       routineId: "r1",
       clientRunId: "client-2",
     });
-    // Either it was admitted (the first finished) or refused with already_queued.
-    const queuedTyped = queued as { type: string; error?: { code: string } };
-    if (queuedTyped.type === "error") expect(queuedTyped.error?.code).toBe("already_queued");
+    expect(errorOf(queued).code).toBe("already_queued");
+    expect(await routineSubmissions(f, "r1")).toHaveLength(1);
+    expect((await routine(f, "r1")).runs.map((run) => run.id)).toEqual(["m-client-1"]);
 
     // Unknown routine id, and a missing clientRunId.
     expect(
@@ -3761,20 +3795,44 @@ describe("routines protocol commands", () => {
       ),
     ).toBe(true);
 
-    // A protocol command is reported too.
-    const before = revisions().length;
-    await call(f, {
+    // Protocol commands are measured on a routine that never fires on its own,
+    // so only the command's own commit can produce the notification.
+    const quiet = await makeFixture({ minIntervalMinutes: 5 });
+    const quietCreated = await quiet.service.create(quiet.convId, {
+      name: "Quiet",
+      instruction: "Say what changed.",
+      rule: { kind: "every", minutes: 5 },
+    });
+    if (!quietCreated.ok) throw new Error("create failed");
+    const quietRevisions = (): number[] =>
+      quiet.events
+        .filter(
+          (event): event is Extract<ProtocolEvent, { event: "routines.changed" }> =>
+            event.type === "event" && event.event === "routines.changed",
+        )
+        .map((event) => event.revision);
+    await waitFor(() => quietRevisions().length >= 1);
+    const before = quietRevisions().length;
+    const paused = await call(quiet, {
       id: "p1",
       type: "routines.setActive",
-      botId: f.botId,
+      botId: quiet.botId,
       routineId: "r1",
       active: false,
     });
-    await waitFor(() => revisions().length > before);
+    expect(paused).toMatchObject({ type: "result" });
+    await waitFor(() => quietRevisions().length > before);
+    expect(quietRevisions()).toHaveLength(before + 1);
     // ...and so is a delete.
-    const beforeDelete = revisions().length;
-    await call(f, { id: "d1", type: "routines.delete", botId: f.botId, routineId: "r1" });
-    await waitFor(() => revisions().length > beforeDelete);
+    const deleted = await call(quiet, {
+      id: "d1",
+      type: "routines.delete",
+      botId: quiet.botId,
+      routineId: "r1",
+    });
+    expect(deleted).toMatchObject({ type: "result" });
+    await waitFor(() => quietRevisions().length > before + 1);
+    expect(quietRevisions().length).toBeGreaterThanOrEqual(before + 2);
 
     // Revisions only ever increase, and no other bot is reported.
     const all = revisions();
@@ -3786,4 +3844,327 @@ describe("routines protocol commands", () => {
       ),
     ).toBe(true);
   }, 90_000);
+});
+
+// ─── Lifecycle recovery ───────────────────────────────────────────────────────
+
+/** A seam that fails its first call, as a withdrawal that hits a storage error. */
+function failOnce(): () => void {
+  let failed = false;
+  return () => {
+    if (failed) return;
+    failed = true;
+    throw new Error("storage hiccup");
+  };
+}
+
+describe("a retry after a failed withdrawal", () => {
+  async function queuedRoutine(seams: RoutineSeams): Promise<Fixture> {
+    const f = await makeFixture({ minIntervalMinutes: 0.02, seams });
+    await f.service.create(f.convId, {
+      name: "Fenced",
+      instruction: "Do it.",
+      rule: { kind: "every", minutes: 0.02 },
+    });
+    await say(f, "hold");
+    await waitFor(async () =>
+      (await routineSubmissions(f, "r1")).some((item) => item.status === "queued"),
+    );
+    return f;
+  }
+
+  it("finishes the recorded cancellation when pause is retried", async () => {
+    const f = await queuedRoutine({ beforeWithdrawal: failOnce() });
+
+    await expect(f.service.pause(f.convId, "r1")).rejects.toThrow("storage hiccup");
+    const fenced = await routine(f, "r1");
+    expect(fenced.active).toBe(false);
+    expect(fenced.cancelling).not.toBeNull();
+    expect((await routineSubmissions(f, "r1"))[0]).toMatchObject({ status: "queued" });
+
+    expect(await f.service.pause(f.convId, "r1")).toMatchObject({ ok: true });
+    expect((await routineSubmissions(f, "r1"))[0]).toMatchObject({ status: "unanswered" });
+    const after = await routine(f, "r1");
+    expect(after.cancelling).toBeNull();
+    expect(after.runs[0]).toMatchObject({ status: "missed", reason: "paused" });
+
+    // With nothing pending, pausing again stays a no-op.
+    expect(await f.service.pause(f.convId, "r1")).toMatchObject({ ok: true });
+  }, 60_000);
+
+  it("resumes the fenced delete when remove is retried", async () => {
+    const f = await queuedRoutine({ beforeWithdrawal: failOnce() });
+
+    await expect(f.service.remove(f.convId, "r1")).rejects.toThrow("storage hiccup");
+    expect((await routine(f, "r1")).deleting).toBe(true);
+
+    expect(await f.service.remove(f.convId, "r1")).toEqual({ ok: true, value: { removed: true } });
+    expect((await readDoc(f))?.routines["r1"]).toBeUndefined();
+    expect((await routineSubmissions(f, "r1"))[0]).toMatchObject({ status: "unanswered" });
+
+    // Absent now: nothing to remove.
+    expect(await f.service.remove(f.convId, "r1")).toEqual({ ok: true, value: { removed: false } });
+  }, 60_000);
+});
+
+describe("Run Now admission", () => {
+  it("arms the expiry sweep even when the bookkeeping after admission fails", async () => {
+    const f = await makeFixture({
+      minIntervalMinutes: 5,
+      reconcileIntervalMs: 200,
+      seams: { afterManualSubmit: failOnce() },
+    });
+    await f.service.create(f.convId, {
+      name: "Paused later",
+      instruction: "Do it.",
+      rule: { kind: "every", minutes: 60 },
+    });
+    await f.service.pause(f.convId, "r1");
+    await say(f, "hold");
+    await waitFor(() => f.prompts.includes("hold"));
+
+    await expect(f.service.runNow(f.convId, "r1", "c1")).rejects.toThrow("storage hiccup");
+    expect((await routineSubmissions(f, "r1"))[0]).toMatchObject({ status: "queued" });
+
+    // No runner exists to re-decide it: only the sweep can expire the input.
+    f.clock.advance(61 * 60_000);
+    await waitFor(
+      async () => (await routineSubmissions(f, "r1"))[0]?.status === "unanswered",
+      10_000,
+    );
+    await waitForRun(f, "m-c1", "missed");
+    expect(await routineSubmissions(f, "r1")).toHaveLength(1);
+  }, 60_000);
+
+  it("replays a known client run id after the routine is done", async () => {
+    const f = await makeFixture({ minIntervalMinutes: 0.02 });
+    const created = await f.service.create(f.convId, {
+      name: "One off",
+      instruction: "Say it once.",
+      rule: { kind: "once", at: f.clock.now() + 2_500 },
+    });
+    if (!created.ok) throw new Error("create failed");
+    expect(await f.service.runNow(f.convId, "r1", "c1")).toMatchObject({ ok: true });
+    await waitForRun(f, "m-c1", "replied");
+    await waitFor(async () => (await routine(f, "r1")).done);
+
+    expect(await f.service.runNow(f.convId, "r1", "c1")).toMatchObject({
+      ok: true,
+      value: { runId: "m-c1", status: "done" },
+    });
+    expect(await f.service.runNow(f.convId, "r1", "c2")).toMatchObject({
+      ok: false,
+      code: "done",
+    });
+  }, 60_000);
+
+  it("reports a placed Run Now that failed as done, not missed, on replay", async () => {
+    const f = await makeFixture({
+      minIntervalMinutes: 5,
+      settings: { retry: { enabled: false } },
+      reply: (context) => {
+        const last = lastModelMessage(context);
+        return last !== undefined && msgText(last).startsWith(ROUTINE_MARKER)
+          ? fauxAssistantMessage(fauxText(""), { stopReason: "error", errorMessage: "boom" })
+          : undefined;
+      },
+    });
+    await f.service.create(f.convId, {
+      name: "Broken",
+      instruction: "Do it.",
+      rule: { kind: "every", minutes: 60 },
+    });
+    await f.service.runNow(f.convId, "r1", "c1");
+    await waitForRun(f, "m-c1", "failed");
+
+    expect(await f.service.runNow(f.convId, "r1", "c1")).toMatchObject({
+      ok: true,
+      value: { status: "done" },
+    });
+  }, 60_000);
+});
+
+describe("the sweep's final rebuild", () => {
+  it("retries when re-arming after an expiry fails, so the next deadline still fires", async () => {
+    const graceMs = 1_000;
+    const f = await makeFixture({ minIntervalMinutes: 5, graceMs, reconcileIntervalMs: 50 });
+    for (const name of ["First", "Second"]) {
+      await f.service.create(f.convId, {
+        name,
+        instruction: "Do it.",
+        rule: { kind: "every", minutes: 60 },
+      });
+    }
+    await f.service.pause(f.convId, "r1");
+    await f.service.pause(f.convId, "r2");
+    await say(f, "hold");
+    await waitFor(() => f.prompts.includes("hold"));
+
+    await f.service.runNow(f.convId, "r1", "c1");
+    f.clock.advance(600);
+    await f.service.runNow(f.convId, "r2", "c2");
+
+    // The sweep that withdraws the first run fails to re-arm for the second.
+    let withdrawn = false;
+    let failed = false;
+    const abort = f.harness.abortSubmission.bind(f.harness);
+    const snapshot = f.harness.snapshot.bind(f.harness);
+    vi.spyOn(f.harness, "abortSubmission").mockImplementation(async (...args) => {
+      const result = await abort(...args);
+      withdrawn = true;
+      return result;
+    });
+    vi.spyOn(f.harness, "snapshot").mockImplementation(((...args: Parameters<typeof snapshot>) => {
+      if (withdrawn && !failed) {
+        failed = true;
+        return Promise.reject(new Error("storage hiccup"));
+      }
+      return snapshot(...args);
+    }) as typeof snapshot);
+
+    f.clock.advance(graceMs - 600 + 100); // only the first run is past its deadline
+    await waitForRun(f, "m-c1", "missed");
+    await waitFor(() => failed);
+
+    f.clock.advance(graceMs);
+    await waitFor(async () => (await routine(f, "r2")).runs[0]?.status === "missed");
+    expect((await routine(f, "r2")).runs[0]).toMatchObject({ reason: "queued_expired" });
+  }, 60_000);
+});
+
+describe("the next-slot cutoff", () => {
+  it("expires a queued scheduled run at the next slot, not the grace window", async () => {
+    const f = await makeFixture({ minIntervalMinutes: 0.02, reconcileIntervalMs: 200 });
+    await f.service.create(f.convId, {
+      name: "Cutoff",
+      instruction: "Do it.",
+      rule: { kind: "every", minutes: 0.02 },
+    });
+    await say(f, "hold");
+    await waitFor(async () => (await routine(f, "r1")).outstanding !== null);
+
+    const first = (await routine(f, "r1")).outstanding!;
+    expect(first.expiresAt).toBeLessThanOrEqual(first.scheduledAt + 1_200);
+
+    // The sweep withdraws it at that cutoff, so it can never start afterwards.
+    const requestId = first.requestId;
+    await waitFor(async () =>
+      (await routineSubmissions(f, "r1")).some(
+        (item) => item.requestId === requestId && item.status === "unanswered",
+      ),
+    );
+    f.release();
+    await sleep(300);
+    const submission = (await routineSubmissions(f, "r1")).find(
+      (item) => item.requestId === requestId,
+    );
+    expect(submission).toMatchObject({ status: "unanswered" });
+    expect((await runs(f)).find((run) => run.id === first.runId)).toMatchObject({
+      status: "missed",
+      reason: "queued_expired",
+    });
+  }, 60_000);
+
+  it("records a replayed dispatch that is out of its window as missed, not run", async () => {
+    let advanced = false;
+    const f = await makeFixture({
+      minIntervalMinutes: 0.02,
+      seams: {
+        // The payload is durable and not yet admitted; time passes before it is.
+        beforeDispatchSubmit: () => {
+          if (advanced) return;
+          advanced = true;
+          f.clock.advance(2 * 60 * 60_000);
+        },
+      },
+    });
+    const created = await f.service.create(f.convId, {
+      name: "Late replay",
+      instruction: "Do it.",
+      rule: { kind: "every", minutes: 0.02 },
+    });
+    if (!created.ok) throw new Error("create failed");
+
+    await waitForRun(f, `s-${created.value.nextAt}`, "missed");
+    const run = (await runs(f))[0]!;
+    expect(run).toMatchObject({ reason: "late" });
+    expect((await routine(f, "r1")).outstanding).toBeNull();
+    expect(
+      (await routineSubmissions(f, "r1")).filter((item) => item.requestId === run.requestId),
+    ).toHaveLength(0);
+    expect((await routine(f, "r1")).nextAt).toBeGreaterThan(f.clock.now());
+  }, 60_000);
+});
+
+describe("the queued-run sweep", () => {
+  it("retries after one failed sweep", async () => {
+    const f = await makeFixture({ minIntervalMinutes: 5, reconcileIntervalMs: 200 });
+    await f.service.create(f.convId, {
+      name: "Paused later",
+      instruction: "Do it.",
+      rule: { kind: "every", minutes: 60 },
+    });
+    await f.service.pause(f.convId, "r1");
+    await say(f, "hold");
+    await waitFor(() => f.prompts.includes("hold"));
+    await f.service.runNow(f.convId, "r1", "c1");
+
+    const failing = vi
+      .spyOn(f.harness, "snapshot")
+      .mockRejectedValueOnce(new Error("storage hiccup"));
+    f.clock.advance(61 * 60_000);
+    await waitFor(
+      async () => (await routineSubmissions(f, "r1"))[0]?.status === "unanswered",
+      10_000,
+    );
+    expect(failing).toHaveBeenCalled();
+    failing.mockRestore();
+  }, 60_000);
+});
+
+describe("update and resume edge cases", () => {
+  it("keeps an overdue slot the old runner never decided when only renamed", async () => {
+    const entered = makeGate();
+    const hold = makeGate();
+    const f = await makeFixture({
+      minIntervalMinutes: 0.02,
+      seams: {
+        beforeWake: async () => {
+          entered.release();
+          await hold.promise;
+        },
+      },
+    });
+    const created = await f.service.create(f.convId, {
+      name: "Waking",
+      instruction: "Do it.",
+      rule: { kind: "every", minutes: 0.02 },
+    });
+    if (!created.ok) throw new Error("create failed");
+    await within(entered.promise, "wake seam");
+
+    const rename = f.service.update(f.convId, "r1", { name: "Renamed" });
+    await sleep(50);
+    hold.release();
+    expect(await within(rename, "rename")).toMatchObject({ ok: true });
+
+    // The replacement runner decides the slot (run or missed) instead of losing it.
+    await waitFor(async () =>
+      (await runs(f)).some((run) => run.id === `s-${created.value.nextAt}`),
+    );
+  }, 60_000);
+
+  it("reports a paused one-off whose time passed as done when resumed", async () => {
+    const f = await makeFixture({ minIntervalMinutes: 0.02 });
+    await f.service.create(f.convId, {
+      name: "Expired",
+      instruction: "Do it.",
+      rule: { kind: "once", at: f.clock.now() + 10 * 60_000 },
+    });
+    await f.service.pause(f.convId, "r1");
+    f.clock.advance(11 * 60_000);
+
+    expect(await f.service.resume(f.convId, "r1")).toMatchObject({ ok: false, code: "done" });
+    expect((await routine(f, "r1")).done).toBe(true);
+  }, 60_000);
 });

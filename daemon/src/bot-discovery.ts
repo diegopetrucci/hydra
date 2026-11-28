@@ -157,6 +157,28 @@ export function findRosterBotByName(bots: readonly RosterBot[], rawName: string)
   return only === undefined ? { kind: "unknown" } : { kind: "found", bot: only };
 }
 
+/**
+ * Resolve the bot a tool call names: by `id` when one is given (the stable
+ * selector `list_bots` shows, immune to the whitespace folding of displayed
+ * names), otherwise by name.  `undefined` when neither says which bot.
+ */
+export function resolveRosterBot(
+  bots: readonly RosterBot[],
+  args: { id?: unknown; name?: unknown },
+): { lookup: BotNameLookup; label: string } | undefined {
+  const id = typeof args.id === "string" ? args.id.trim() : "";
+  if (id.length > 0) {
+    const bot = bots.find((candidate) => candidate.id === id);
+    return {
+      lookup: bot ? { kind: "found", bot } : { kind: "unknown" },
+      label: `has the id ${id}`,
+    };
+  }
+  const name = typeof args.name === "string" ? args.name.trim() : "";
+  if (name.length === 0) return undefined;
+  return { lookup: findRosterBotByName(bots, name), label: `is named "${name}"` };
+}
+
 /** Every character that breaks a line in text a model or a document may write.
  * CRLF leads so it counts as one break, not two.
  */
@@ -202,7 +224,7 @@ const ROUTINES_UNAVAILABLE_LINE = "  - (routines unavailable)";
  * read is reported on its own line.
  */
 async function listedBotLines(host: BotRosterHost, bot: RosterBot): Promise<string[]> {
-  const head = `- ${oneLine(bot.name)}${bot.primary ? " (main bot)" : ""}: ${listedInstructions(bot.instructions)}`;
+  const head = `- ${oneLine(bot.name)} [id ${bot.id}]${bot.primary ? " (main bot)" : ""}: ${listedInstructions(bot.instructions)}`;
   let routines: readonly RosterRoutine[];
   try {
     routines = await host.routines(bot.id);
@@ -269,7 +291,7 @@ function discoveryTools(readHost: () => BotRosterHost | undefined): ToolRegistra
       "and its routines with their schedule, whether each is paused or done, and the start of what it does. " +
       "Use it when the user asks what bots they have or what one of them does, or to see which bot a " +
       "request belongs to. " +
-      "Call describe_bot with a bot's name for its full instructions and routines.",
+      "Each bot shows its id; call describe_bot with a bot's id (or name) for its full instructions and routines.",
     parameters: {
       type: "object" as const,
       properties: {},
@@ -294,7 +316,7 @@ function discoveryTools(readHost: () => BotRosterHost | undefined): ToolRegistra
     name: "describe_bot",
     description:
       "One bot's full instructions and routines, neither cut short, for when you need to know what a bot " +
-      "does or how it works. Use it with the name list_bots shows; call list_bots first if you are unsure of it.",
+      "does or how it works. Use it with the id (or name) list_bots shows; call list_bots first if you are unsure of it.",
     parameters: {
       type: "object" as const,
       properties: {
@@ -303,28 +325,29 @@ function discoveryTools(readHost: () => BotRosterHost | undefined): ToolRegistra
           description:
             "The bot's name, as list_bots shows it. Matching ignores case unless two bots differ only in case.",
         },
+        id: {
+          type: "string" as const,
+          description: "The bot's id, as list_bots shows it. Takes precedence over name.",
+        },
       },
-      required: ["name"],
+      required: [] as string[],
     },
 
     execute: async (rawArgs): Promise<ToolExecutionResult> => {
       const host = readHost();
       if (!host) return refusalText(DISCOVERY_UNAVAILABLE_TEXT);
 
-      const args = rawArgs as { name?: unknown };
-      const name = typeof args["name"] === "string" ? args["name"].trim() : "";
-      if (name.length === 0) return errorText("say which bot.");
-
-      // A name is matched the way the app shows it (see findRosterBotByName).
-      const lookup = findRosterBotByName(host.bots(), name);
+      const resolved = resolveRosterBot(host.bots(), rawArgs as { id?: unknown; name?: unknown });
+      if (!resolved) return errorText("say which bot.");
+      const { lookup, label } = resolved;
       if (lookup.kind === "ambiguous") {
         return errorText(
-          `several bots match "${name}": ${lookup.matches.map((candidate) => oneLine(candidate.name)).join(", ")}. ` +
-            "Call describe_bot with one of those exact names.",
+          `several bots match "${String(rawArgs["name"]).trim()}": ${lookup.matches.map((candidate) => `${oneLine(candidate.name)} [id ${candidate.id}]`).join(", ")}. ` +
+            "Call describe_bot with one of those ids.",
         );
       }
       if (lookup.kind === "unknown") {
-        return errorText(`no bot is named "${name}". Call list_bots for the bot names.`);
+        return errorText(`no bot ${label}. Call list_bots for the bot names.`);
       }
 
       const lines = await describedBotLines(host, lookup.bot);

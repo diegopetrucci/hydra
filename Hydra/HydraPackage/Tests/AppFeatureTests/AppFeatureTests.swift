@@ -528,6 +528,28 @@ struct AppFeatureTests {
         await store.send(.botsLoaded(bots)) {
             $0.bots = IdentifiedArray(uniqueElements: bots)
             $0.hasLoadedBots = true
+            // ...and the chat the tap asked for opens now that the bot is known.
+            $0.chat = ChatFeature.State(botID: "2", botName: stubRecentlyActiveBot.name)
+        }
+    }
+
+    @Test("selecting a bot that is already working starts its chat with that activity")
+    func selectedChatStartsWithBotActivity() async {
+        let activity = BotActivity.tool(name: "web_search", label: "Searching the web")
+        let store = TestStore(
+            initialState: AppFeature.State(
+                bots: [stubMainBot, stubRecentlyActiveBot],
+                botActivities: ["2": activity]
+            )
+        ) {
+            AppFeature()
+        }
+
+        await store.send(.botSelected("2")) {
+            $0.selectedBotID = "2"
+            var chat = ChatFeature.State(botID: "2", botName: stubRecentlyActiveBot.name)
+            chat.activity = activity
+            $0.chat = chat
         }
     }
 
@@ -749,12 +771,15 @@ struct AppFeatureTests {
 
     @Test("a bot.error for the open chat is forwarded with the daemon's background marker")
     func botErrorForwardsBackgroundMarker() async {
+        // A send is on record, so a non-background error would offer Retry for it.
+        var chat = chatState()
+        chat.lastUserClientMessageID = "client-1"
         let store = TestStore(
             initialState: AppFeature.State(
                 bots: IdentifiedArray(uniqueElements: stubBots),
                 selectedBotID: "1",
                 daemonStatus: .connected,
-                chat: chatState()
+                chat: chat
             )
         ) {
             AppFeature()
@@ -1676,7 +1701,7 @@ struct AppFeatureTests {
         } withDependencies: {
             $0.daemonClient.memoryList = { botID in
                 listed.withValue { $0.append(botID) }
-                return MemoryListResult(entries: [], aboutYou: AboutYou(), revision: 0, aboutYouRevision: 0)
+                return MemoryListResult(entries: [], aboutYou: AboutYou(), revision: 7, aboutYouRevision: 0)
             }
         }
 
@@ -1685,11 +1710,9 @@ struct AppFeatureTests {
         store.exhaustivity = .off
         await store.finish()
         await store.skipReceivedActions()
-        store.assert {
-            $0.botDetails?.memory.revision == 7
-            $0.botDetails?.memory.loadToken == 1
-            $0.botDetails?.memory.isLoading == false
-        }
+        #expect(store.state.botDetails?.memory.revision == 7)
+        #expect(store.state.botDetails?.memory.loadToken == 1)
+        #expect(store.state.botDetails?.memory.isLoading == false)
 
         #expect(listed.value == ["1"])
     }
@@ -1739,11 +1762,9 @@ struct AppFeatureTests {
         store.exhaustivity = .off
         await store.finish()
         await store.skipReceivedActions()
-        store.assert {
-            $0.botDetails?.memory.aboutYouRevision == 3
-            $0.botDetails?.memory.loadToken == 1
-            $0.botDetails?.memory.aboutYou == shared
-        }
+        #expect(store.state.botDetails?.memory.aboutYouRevision == 3)
+        #expect(store.state.botDetails?.memory.loadToken == 1)
+        #expect(store.state.botDetails?.memory.aboutYou == shared)
     }
 
     @Test("routines.changed for another bot is ignored")
@@ -1797,10 +1818,8 @@ struct AppFeatureTests {
         store.exhaustivity = .off
         await store.finish()
         await store.skipReceivedActions()
-        store.assert {
-            $0.botDetails?.isLoading == false
-            $0.botDetails?.loadToken == 1
-        }
+        #expect(store.state.botDetails?.isLoading == false)
+        #expect(store.state.botDetails?.loadToken == 1)
         #expect(listed.value == 1)
     }
 }

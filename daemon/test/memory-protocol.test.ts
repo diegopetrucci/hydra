@@ -93,16 +93,19 @@ async function makeFixture(options: FixtureOptions = {}): Promise<Fixture> {
     options.withoutMemory ? undefined : service,
     false, // createPrimaryBot
   );
-  await core.start();
-
+  // Registered before start() so a failed start still releases the harness.
   let closed = false;
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;
-    await core.close();
-    await harness.close(ctx);
+    try {
+      await core.close();
+    } finally {
+      await harness.close(ctx);
+    }
   };
   cleanup.push(close);
+  await core.start();
 
   // Scripted responses: each queued factory answers one model request.
   const scripted: FauxResponseFactory[] = [];
@@ -263,7 +266,14 @@ describe("memory.list", () => {
     const f = await makeFixture();
     const first = await f.createBot("First Bot");
     const second = await f.createBot("Second Bot");
-    await f.service.remember(Number(first) as ConversationId, "fact", "Only the first knows.");
+    const seeded = await f.service.remember(
+      Number(first) as ConversationId,
+      "fact",
+      "Only the first knows.",
+    );
+    expect(seeded.ok).toBe(true);
+    const own = await f.core.handleRequest({ id: "l0", type: "memory.list", botId: first });
+    expect(resultOf(own)["entries"]).toHaveLength(1);
 
     const res = await f.core.handleRequest({ id: "l1", type: "memory.list", botId: second });
     expect(resultOf(res)["entries"]).toEqual([]);
@@ -459,8 +469,8 @@ describe("stdout", () => {
       spy.mockRestore();
     }
 
-    // Anything JSON-looking would be a protocol line written behind main.ts's back.
-    expect(written.filter((line) => line.trimStart().startsWith("{"))).toEqual([]);
+    // Nothing at all may reach stdout: a stray log would corrupt the protocol stream.
+    expect(written).toEqual([]);
     // And every event the commands produced is a protocol event.
     for (const event of f.events) {
       expect(event.type).toBe("event");

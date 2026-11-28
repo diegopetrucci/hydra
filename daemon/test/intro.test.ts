@@ -18,7 +18,7 @@
  *   (d) The intro does not delay bots.create until generation finishes (slow faux response).
  */
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Harness, MemoryStorage, createRegistry } from "@earendil-works/pi-durable";
 import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai/providers/faux";
@@ -61,6 +61,7 @@ async function makeIntroCore(botModel: BotModel = TEST_BOT_MODEL): Promise<{
   core: DaemonCore;
   events: ProtocolEvent[];
   faux: FauxProviderHandle;
+  harness: Harness;
 }> {
   const { models, faux } = await createTestModels();
   const harness = await Harness.open(
@@ -94,7 +95,7 @@ async function makeIntroCore(botModel: BotModel = TEST_BOT_MODEL): Promise<{
     false,
   );
   await core.start();
-  return { core, events, faux };
+  return { core, events, faux, harness };
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
@@ -204,6 +205,27 @@ describe("bot intro turn", () => {
     expect(msgs).toHaveLength(1);
     expect(msgs[0]!.role).toBe("assistant");
     expect(msgs[0]!.text).toContain("Hello! I'm your assistant.");
+  });
+
+  it("(e) a failed intro lookup is logged and skipped; bots.create still succeeds", async () => {
+    const { core, events, harness } = await makeIntroCore();
+    const create = harness.createConversation.bind(harness);
+    vi.spyOn(harness, "createConversation").mockImplementation(async (...args) => {
+      const conv = await create(...args);
+      vi.spyOn(conv, "entries").mockRejectedValue(new Error("storage hiccup"));
+      return conv;
+    });
+
+    const res = await core.handleRequest({
+      id: "r1",
+      type: "bots.create",
+      name: "Lookup Fails",
+      instructions: "",
+      model: "faux/faux-1",
+    });
+    expect(res).toMatchObject({ type: "result" });
+    await new Promise<void>((r) => setTimeout(r, 200));
+    expect(events.filter((e) => e.event === "message.started")).toHaveLength(0);
   });
 
   it("(c) with no credentials, bots.create succeeds and no message.* or bot.error events follow", async () => {

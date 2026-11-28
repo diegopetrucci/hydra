@@ -147,6 +147,23 @@ struct BotDetailsFeatureTests {
         }
     }
 
+    @Test("a routine list answer keeps the switch value of a routine with a pause pending")
+    func loadedKeepsPendingSwitchValue() async {
+        var paused = standup
+        paused.active = false
+        var initialState = state([paused], isLoading: true, loadToken: 1)
+        initialState.settingActiveIDs = ["r1"]
+        let store = TestStore(initialState: initialState) {
+            BotDetailsFeature()
+        }
+
+        // The list was requested before the tap, so it still says active.
+        await store.send(._loaded(token: 1, routines: [standup, deploy])) {
+            $0.isLoading = false
+            $0.routines = [paused, self.deploy]
+        }
+    }
+
     @Test("reconnecting refetches and clears requests that were in flight")
     func reconnectedRefetches() async {
         var initialState = state([standup])
@@ -172,11 +189,9 @@ struct BotDetailsFeatureTests {
         store.exhaustivity = .off
         await store.finish()
         await store.skipReceivedActions()
-        store.assert {
-            $0.isLoading == false
-            $0.routines == [standup]
-            $0.memory.isLoading == false
-        }
+        #expect(!store.state.isLoading)
+        #expect(store.state.routines == [standup])
+        #expect(!store.state.memory.isLoading)
     }
 
     // MARK: - Memory routing
@@ -203,11 +218,9 @@ struct BotDetailsFeatureTests {
         store.exhaustivity = .off
         await store.finish()
         await store.skipReceivedActions()
-        store.assert {
-            $0.memory.revision == 4
-            $0.memory.loadToken == 1
-            $0.memory.isLoading == false
-        }
+        #expect(store.state.memory.revision == 4)
+        #expect(store.state.memory.loadToken == 1)
+        #expect(!store.state.memory.isLoading)
 
         #expect(listed.value == ["1"], "the sheet's own bot id is read")
     }
@@ -231,11 +244,9 @@ struct BotDetailsFeatureTests {
         store.exhaustivity = .off
         await store.finish()
         await store.skipReceivedActions()
-        store.assert {
-            $0.memory.aboutYouRevision == 6
-            $0.memory.loadToken == 1
-            $0.memory.aboutYou == AboutYou(name: "Diego")
-        }
+        #expect(store.state.memory.aboutYouRevision == 6)
+        #expect(store.state.memory.loadToken == 1)
+        #expect(store.state.memory.aboutYou == AboutYou(name: "Diego"))
     }
 
     // MARK: - Pause switch
@@ -403,15 +414,19 @@ struct BotDetailsFeatureTests {
 
         await store.send(.runNowButtonTapped(id: "r1")) {
             $0.runNowIDs = ["r1"]
+            $0.runNowKeys = ["r1": "00000000-0000-0000-0000-000000000000"]
         }
         await store.receive(\._runNowFinished) {
             $0.runNowIDs = []
+            $0.runNowKeys = [:]
         }
         await store.send(.runNowButtonTapped(id: "r1")) {
             $0.runNowIDs = ["r1"]
+            $0.runNowKeys = ["r1": "00000000-0000-0000-0000-000000000001"]
         }
         await store.receive(\._runNowFinished) {
             $0.runNowIDs = []
+            $0.runNowKeys = [:]
         }
         await store.finish()
 
@@ -432,11 +447,89 @@ struct BotDetailsFeatureTests {
 
         await store.send(.runNowButtonTapped(id: "r1")) {
             $0.runNowIDs = ["r1"]
+            $0.runNowKeys = ["r1": "00000000-0000-0000-0000-000000000000"]
         }
         await store.receive(\._runNowFailed) {
             $0.runNowIDs = []
+            $0.runNowKeys = [:]
             $0.actionErrors["r1"] = "A run is already waiting."
         }
+    }
+
+    @Test("Run Now retried after a dropped connection reuses the same client run id")
+    func runNowRetryReusesKeyAfterAmbiguousFailure() async {
+        let seen = LockIsolated<[String]>([])
+        let calls = LockIsolated(0)
+
+        let store = TestStore(initialState: state([standup])) {
+            BotDetailsFeature()
+        } withDependencies: {
+            $0.uuid = .incrementing
+            $0.daemonClient.routinesRunNow = { _, _, clientRunID in
+                seen.withValue { $0.append(clientRunID) }
+                if calls.withValue({ $0 += 1; return $0 }) == 1 {
+                    throw DaemonError(code: "daemon_exited", message: "Daemon exited unexpectedly")
+                }
+                return RoutineRunNowResult(runID: "m-1", status: .queued)
+            }
+        }
+
+        await store.send(.runNowButtonTapped(id: "r1")) {
+            $0.runNowIDs = ["r1"]
+            $0.runNowKeys = ["r1": "00000000-0000-0000-0000-000000000000"]
+        }
+        await store.receive(\._runNowFailed) {
+            $0.runNowIDs = []
+            $0.actionErrors["r1"] = "Daemon exited unexpectedly"
+        }
+        await store.send(.runNowButtonTapped(id: "r1")) {
+            $0.runNowIDs = ["r1"]
+            $0.actionErrors["r1"] = nil
+        }
+        await store.receive(\._runNowFinished) {
+            $0.runNowIDs = []
+            $0.runNowKeys = [:]
+        }
+
+        #expect(seen.value == ["00000000-0000-0000-0000-000000000000", "00000000-0000-0000-0000-000000000000"], "the daemon replays on the key, so the retry must repeat it")
+    }
+
+    @Test("Run Now retried after a correlated internal_error reuses the same client run id")
+    func runNowRetryReusesKeyAfterInternalError() async {
+        let seen = LockIsolated<[String]>([])
+        let calls = LockIsolated(0)
+
+        let store = TestStore(initialState: state([standup])) {
+            BotDetailsFeature()
+        } withDependencies: {
+            $0.uuid = .incrementing
+            $0.daemonClient.routinesRunNow = { _, _, clientRunID in
+                seen.withValue { $0.append(clientRunID) }
+                if calls.withValue({ $0 += 1; return $0 }) == 1 {
+                    throw DaemonError(code: "internal_error", message: "Bookkeeping failed")
+                }
+                return RoutineRunNowResult(runID: "m-1", status: .queued)
+            }
+        }
+
+        await store.send(.runNowButtonTapped(id: "r1")) {
+            $0.runNowIDs = ["r1"]
+            $0.runNowKeys = ["r1": "00000000-0000-0000-0000-000000000000"]
+        }
+        await store.receive(\._runNowFailed) {
+            $0.runNowIDs = []
+            $0.actionErrors["r1"] = "Bookkeeping failed"
+        }
+        await store.send(.runNowButtonTapped(id: "r1")) {
+            $0.runNowIDs = ["r1"]
+            $0.actionErrors["r1"] = nil
+        }
+        await store.receive(\._runNowFinished) {
+            $0.runNowIDs = []
+            $0.runNowKeys = [:]
+        }
+
+        #expect(seen.value.count == 2 && seen.value[0] == seen.value[1])
     }
 
     @Test("a Run Now that never reaches the chat says so")
@@ -452,9 +545,11 @@ struct BotDetailsFeatureTests {
 
         await store.send(.runNowButtonTapped(id: "r1")) {
             $0.runNowIDs = ["r1"]
+            $0.runNowKeys = ["r1": "00000000-0000-0000-0000-000000000000"]
         }
         await store.receive(\._runNowFinished) {
             $0.runNowIDs = []
+            $0.runNowKeys = [:]
             $0.actionErrors["r1"] = "That run couldn't start. Try Run Now again."
         }
     }

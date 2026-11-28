@@ -281,6 +281,58 @@ describe("autumn fold", () => {
   });
 });
 
+describe("fall-back one-off HH:MM", () => {
+  it("uses the second reading of a repeated local time while it is still ahead", () => {
+    // 01:15 GMT: the 01:30 BST reading has passed, 01:30 GMT is 15 minutes away.
+    expect(parseOnceAt("01:30", Date.UTC(2026, 9, 25, 1, 15))).toEqual({
+      ms: Date.UTC(2026, 9, 25, 1, 30),
+    });
+    // Before the first reading, the first one is still chosen.
+    expect(parseOnceAt("01:30", Date.UTC(2026, 9, 24, 23, 0))).toEqual({
+      ms: Date.UTC(2026, 9, 25, 0, 30),
+    });
+    // After both readings, it rolls to tomorrow.
+    expect(parseOnceAt("01:30", Date.UTC(2026, 9, 25, 1, 45))).toEqual({
+      ms: local(2026, 10, 26, 1, 30),
+    });
+  });
+});
+
+describe("fall-back one-off HH:MM with a half-hour shift", () => {
+  it("uses the real offset change, not an hour, for Lord Howe", () => {
+    const previous = process.env.TZ;
+    process.env.TZ = "Australia/Lord_Howe";
+    try {
+      // Clocks go back 30 minutes at 02:00 local on 2026-04-05: 01:45 happens at
+      // 14:45Z (+11:00) and again at 15:15Z (+10:30).
+      expect(parseOnceAt("01:45", Date.UTC(2026, 3, 4, 14, 50))).toEqual({
+        ms: Date.UTC(2026, 3, 4, 15, 15),
+      });
+    } finally {
+      process.env.TZ = previous;
+    }
+  });
+});
+
+describe("fractional-minute intervals", () => {
+  it("returns whole-millisecond slots strictly after the reference", () => {
+    const rule: RoutineRule = { kind: "every", minutes: 5.000003, anchor: 1_800_000_000_000 };
+    let at = rule.anchor;
+    for (let i = 0; i < 50; i++) {
+      const next = nextOccurrence(rule, at)!;
+      expect(Number.isInteger(next)).toBe(true);
+      expect(next).toBeGreaterThan(at);
+      at = next;
+    }
+  });
+
+  it("keeps an exact 5-minute cadence unchanged", () => {
+    const rule: RoutineRule = { kind: "every", minutes: 5, anchor: 1_800_000_000_000 };
+    expect(nextOccurrence(rule, rule.anchor)).toBe(rule.anchor + 300_000);
+    expect(nextOccurrence(rule, rule.anchor + 300_000)).toBe(rule.anchor + 600_000);
+  });
+});
+
 // ─── due and grace boundaries ────────────────────────────────────────────────
 
 describe("decideWake", () => {

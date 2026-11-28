@@ -260,6 +260,10 @@ export interface RoutineSeams {
   beforeManualSubmit?(
     info: RoutineSeamInfo & { runId: string; requestId: string },
   ): void | Promise<void>;
+  /** In `runNow`, after the input is admitted and before its status is read and linked. */
+  afterManualSubmit?(
+    info: RoutineSeamInfo & { runId: string; requestId: string },
+  ): void | Promise<void>;
   /**
    * In a lifecycle operation: after the fence commit and the old runner's abort,
    * before the recorded cancellation is withdrawn.

@@ -65,13 +65,14 @@ Identify the daemon.
     "watch_ci", "stop_watching_ci",
     "create_routine", "update_routine", "list_routines",
     "pause_routine", "resume_routine", "delete_routine",
-    "create_bot", "list_bots", "describe_bot", "message_bot"
+    "remember", "update_memory", "forget",
+    "list_bots", "describe_bot", "message_bot", "create_bot"
   ]
 }
 ```
 
 `tools` lists the names of every tool available to bots: the three web tools,
-the two CI watcher tools, the six routine tools, the two discovery tools every
+the two CI watcher tools, the six routine tools, the three memory tools (`remember`, `update_memory`, `forget`), the two discovery tools every
 bot has (`list_bots` and `describe_bot`), `message_bot` every bot has, and
 BOSSMAN's `create_bot` are always present in v1.
 Connector tools (`mcp__<connector>__<tool>`) and `tool_search` are dynamic: they exist only
@@ -712,13 +713,13 @@ small extension selected for every bot's conversation, BOSSMAN included:
 | Tool | Arguments | Consent |
 |---|---|---|
 | `list_bots` | none | always allowed |
-| `describe_bot` | `name` | always allowed |
+| `describe_bot` | `id` or `name` | always allowed |
 
 Both only read, so they answer in any turn — a routine run, a CI wake, the intro
 — and every bot gets the same answer for the same roster. Knowing who does what
 is every bot's; creating a bot is BOSSMAN's alone.
 
-`list_bots` returns one line per bot: its name, `(main bot)` for BOSSMAN, and
+`list_bots` returns one line per bot: its name, its stable id as `[id N]`, `(main bot)` for BOSSMAN, and
 the first 200 characters of its instructions. Under a bot that has routines it
 adds one indented line per routine, oldest first: the routine's name, its
 schedule in parentheses — with `; paused` or `; done` inside them when it is not
@@ -744,7 +745,7 @@ another bot's chats or memory. It works in any turn.
 This shows each bot's instructions and routines, cut at 200 characters. Call describe_bot with a bot's name for the full text. You can't see any bot's chats or memory, so don't guess how it behaves beyond this.
 ```
 
-`describe_bot` takes one bot's `name` and returns that bot whole: its
+`describe_bot` takes one bot's `id` (as `list_bots` shows it; it wins over `name`) or `name` and returns that bot whole: its
 instructions and every routine's instruction, with nothing cut and every line
 break kept. It is read-only, so it works in any turn, as `list_bots` does.
 Structure sits at the start of a line — `Bot:`, alone or with ` (main bot)`;
@@ -813,7 +814,7 @@ Every bot may send one message to another bot, BOSSMAN included:
 
 | Tool | Arguments | Consent |
 |---|---|---|
-| `message_bot` | `name`, `message` | needs a turn a person started |
+| `message_bot` | `id` or `name`, `message` | needs a turn a person started |
 
 `message_bot` delivers the message into the other bot's own chat, where that bot
 works on it, and returns one line naming the bot it went to. The delivery is an
@@ -834,9 +835,9 @@ turn cannot both slip past them:
 - **Per human input** — 3 sends from one of the user's messages.
 - **Waiting for a reply** — 3 unanswered exchanges per sending bot.
 
-`name` is matched exactly as `describe_bot` matches it: trimmed, an exact name
+`id` selects a bot by the id `list_bots` shows and wins over `name`; it is the way to reach a bot whose name folds differently. `name` is matched exactly as `describe_bot` matches it: trimmed, an exact name
 wins, one case-insensitive match is taken, and several are refused with their
-exact names. A name no bot has is refused with the bot names themselves, one
+names and ids. A name no bot has is refused with the bot names themselves, one
 line each, so a bot can correct itself in one call. Both arguments are trimmed
 and the message is 1–2,000 characters.
 
