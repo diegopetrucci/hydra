@@ -25,7 +25,8 @@
  */
 
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { Context, Draft } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
+import type { Draft } from "@earendil-works/chord/delta";
 import { defineDoc, defineExtension, section } from "@earendil-works/pi-durable";
 import type {
   ConversationDocToken,
@@ -123,6 +124,7 @@ export const MemoryDoc: ConversationDocToken<MemoryDocValue> = defineDoc<MemoryD
   scope: "conversation",
   history: "latest",
   fork: "current",
+  checkpointWhen: () => false,
   initial: () => ({ entries: {}, nextId: 1, revision: 0 }),
 });
 
@@ -131,6 +133,7 @@ export const AboutYouDoc: SessionDocToken<AboutYouDocValue> = defineDoc<AboutYou
   kind: "hydra.about-you",
   version: 1,
   scope: "session",
+  checkpointWhen: () => false,
   initial: () => ({ revision: 0 }),
 });
 

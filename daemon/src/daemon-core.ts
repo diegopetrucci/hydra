@@ -6,7 +6,7 @@
  * lock-file management live in main.ts.
  */
 
-import type { Context } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { AssistantEntry, Harness, UserEntry } from "@earendil-works/pi-durable";
 import type {
@@ -76,6 +76,7 @@ import type {
   RoutinesSetActiveRequest,
 } from "./protocol.js";
 import { BotWatcher } from "./bot-watcher.js";
+import { CommitRouter } from "./commit-router.js";
 import type { BotEventHooks, GetBotFn, UpdateLastMessageFn } from "./bot-watcher.js";
 import { AuthManager } from "./auth-manager.js";
 import type { LoginFn } from "./auth-manager.js";
@@ -98,10 +99,19 @@ const KNOWN_PROVIDERS = [BOT_MODEL.provider] as const;
  * run reports and the id it was admitted under are one vocabulary.
  */
 
+/** Longest `close()` waits for in-flight core work before giving up on it. */
+const CLOSE_JOIN_MS = 3_000;
+
 export type EmitFn = (event: ProtocolEvent) => void;
 
 export class DaemonCore {
   private readonly watchers = new Map<ConversationId, BotWatcher>();
+  /** One stored-commit observer for every bot watcher; installed before the first bot exists. */
+  private commitRouter?: CommitRouter;
+  /** Set when `close()` begins: nothing is emitted afterwards. */
+  private closing = false;
+  /** Fire-and-forget hook work, so `close()` can let it settle before the Harness closes. */
+  private readonly pendingHooks = new Set<Promise<unknown>>();
   /** In-memory cache: convId → typed metadata. */
   private botsCache: Map<string, StoredBotMeta> = new Map();
   private readonly credentials: CredentialStore;
@@ -218,15 +228,17 @@ export class DaemonCore {
       //.  Handed off, never awaited — this runs inside the tool call.
       sent: (info) => {
         const convId = Number(info.botId) as ConversationId;
-        void this.emitBotMessages(
-          convId,
-          (item) => item.botMessage.exchangeId === info.exchangeId,
-        ).catch((error: unknown) => {
-          process.stderr.write(
-            `[hydra-daemon] bot messages: emitting the sent item for bot ${info.botId} failed ` +
-              `(${describeError(error)})\n`,
-          );
-        });
+        void this.trackHook(() =>
+          this.emitBotMessages(
+            convId,
+            (item) => item.botMessage.exchangeId === info.exchangeId,
+          ).catch((error: unknown) => {
+            process.stderr.write(
+              `[hydra-daemon] bot messages: emitting the sent item for bot ${info.botId} failed ` +
+                `(${describeError(error)})\n`,
+            );
+          }),
+        );
       },
     });
   }
@@ -284,6 +296,12 @@ export class DaemonCore {
    * start the task scheduler and let BOSSMAN say hello.
    */
   async start(): Promise<void> {
+    // The stored-commit source of every watcher exists before any bot does:
+    // creating the primary bot attaches a watcher, and routine recovery and
+    // `resume()` come later still.
+    this.commitRouter = new CommitRouter(this.harness);
+    this.commitRouter.install();
+
     // Follow routine changes for the app: every commit that changes a bot's
     // routines document — a bot tool, a protocol command, a runner phase or an
     // outcome transition — reports its new revision here.
@@ -443,6 +461,7 @@ export class DaemonCore {
 
   /** Gracefully tear down all watchers. */
   async close(): Promise<void> {
+    this.closing = true;
     // Nothing may sweep once the harness is going away: the messaging service's
     // timer reads submissions, and a pass that was already due would find a
     // closed Session.
@@ -457,10 +476,47 @@ export class DaemonCore {
     this.stopMemoryEvents?.();
     this.stopMemoryEvents = undefined;
 
-    for (const watcher of this.watchers.values()) {
-      await watcher.stop();
+    // Every watcher is invalidated (its synchronous part of `stop()`) and the
+    // router detached before the first await, so nothing queues behind a close.
+    const stopping = [...this.watchers.values()].map((watcher) => watcher.stop());
+    this.commitRouter?.detach();
+    // One deadline covers the watcher join and the hook join together: work stuck on
+    // a session that can no longer answer never settles, and a hung join would hang
+    // shutdown. Everything new is already fenced off.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<"expired">((resolve) => {
+      timer = setTimeout(() => resolve("expired"), CLOSE_JOIN_MS);
+      timer.unref();
+    });
+    try {
+      const watchers = await Promise.race([Promise.all(stopping), expired]);
+      this.watchers.clear();
+      if (watchers === "expired") return;
+      await this.settleHooks(expired);
+    } finally {
+      clearTimeout(timer);
     }
-    this.watchers.clear();
+  }
+
+  /** Join every piece of tracked core work: nothing may touch storage once the Harness closes. */
+  private async settleHooks(expired: Promise<"expired">): Promise<void> {
+    while (this.pendingHooks.size > 0) {
+      const outcome = await Promise.race([Promise.allSettled(this.pendingHooks), expired]);
+      if (outcome === "expired") return;
+    }
+  }
+
+  /**
+   * Run core work started by a hook or a host callback, tracked so `close()` joins it.
+   * Once closing, the work is never started: its first storage read would be too late.
+   */
+  private trackHook<T>(work: () => Promise<T>): Promise<T | undefined> {
+    if (this.closing) return Promise.resolve(undefined);
+    const running = work();
+    this.pendingHooks.add(running);
+    const done = (): void => void this.pendingHooks.delete(running);
+    running.then(done, done);
+    return running;
   }
 
   /** Dispatch one incoming parsed-JSON value to the appropriate command handler. */
@@ -673,9 +729,12 @@ export class DaemonCore {
     );
 
     this.botsCache.set(String(conv.id), meta);
-    await this.attachWatcher(conv.id);
-
     const bot = metaToBotInfo(String(conv.id), meta);
+    // A creation that resumes after close began is committed and nothing more: no
+    // watcher, no observer and no announcement start once the core is closing.
+    if (this.closing) return { conv, bot };
+    await this.attachWatcher(conv.id);
+    if (this.closing) return { conv, bot };
     this.emitFn({ type: "event", event: "bot.updated", bot });
     return { conv, bot };
   }
@@ -690,7 +749,7 @@ export class DaemonCore {
    * exception: it gets its intro on the first sign-in instead).
    */
   private async submitIntro(conv: Conversation, name: string): Promise<void> {
-    if (!this.enableIntro) return;
+    if (!this.enableIntro || this.closing) return;
     // Optional work after the bot is committed: a failed lookup must not turn
     // bots.create into an error (a retry would create a second bot).
     try {
@@ -705,6 +764,7 @@ export class DaemonCore {
     const provider = this.botsCache.get(String(conv.id))?.provider || this.botModel.provider;
     const auth = await this.piModels.getAuth(provider).catch(() => undefined);
     if (!auth) return;
+    if (this.closing) return;
 
     try {
       await conv.submit(
@@ -1331,7 +1391,9 @@ export class DaemonCore {
     convId: ConversationId,
     only?: (item: BotMessageInfo) => boolean,
   ): Promise<void> {
+    if (this.closing) return;
     const items = await this.botMessageItems(convId);
+    if (this.closing) return;
     const messages = only === undefined ? items : items.filter(only);
     if (messages.length === 0) return;
     this.emitFn({
@@ -1344,7 +1406,7 @@ export class DaemonCore {
   }
 
   private async attachWatcher(convId: ConversationId): Promise<void> {
-    if (this.watchers.has(convId)) return;
+    if (this.closing || this.watchers.has(convId)) return;
 
     const getBot: GetBotFn = (id) => this.botsCache.get(String(id));
 
@@ -1355,14 +1417,18 @@ export class DaemonCore {
         this.botsCache.set(String(id), updated);
       }
 
-      await this.harness.commit(async (tx) => {
-        const reg = await tx.doc(BotsRegistryDoc);
-        const existing = reg.bots[String(id)];
-        if (existing) {
-          existing["lastMessagePreview"] = preview;
-          existing["lastMessageAt"] = at;
-        }
-      }, this.ctx);
+      // The preview write is storage work like a hook: tracked, and never started
+      // once the core is closing.
+      await this.trackHook(() =>
+        this.harness.commit(async (tx) => {
+          const reg = await tx.doc(BotsRegistryDoc);
+          const existing = reg.bots[String(id)];
+          if (existing) {
+            existing["lastMessagePreview"] = preview;
+            existing["lastMessageAt"] = at;
+          }
+        }, this.ctx),
+      );
     };
 
     const watcher = new BotWatcher(
@@ -1374,6 +1440,7 @@ export class DaemonCore {
       this.ctx,
       this.onRunStart,
       this.botEventHooks(convId),
+      this.commitRouter,
     );
     this.watchers.set(convId, watcher);
     await watcher.start();
@@ -1408,8 +1475,8 @@ export class DaemonCore {
   /**
    * The bot-messaging follower of one bot, or undefined without the service.
    *
-   * Every call is handed off and never awaited: they run inside pi-durable's event
-   * delivery, and a reconciliation waits on submissions of this very bot, so
+   * Every call is handed off and never awaited: they run from the watcher's drain
+   * loop, and a reconciliation waits on submissions of this very bot, so
    * awaiting one here would hold back every protocol event.  A failure is logged
    * and left to the next reconciliation — every state the service writes is
    * re-derivable from durable state, so a dropped event costs lateness, not truth.
@@ -1428,22 +1495,26 @@ export class DaemonCore {
       );
     };
     const emitFor = (filter: (item: BotMessageInfo) => boolean): void => {
-      void this.emitBotMessages(convId, filter).catch((error: unknown) =>
-        report("emitting items", error),
+      void this.trackHook(() =>
+        this.emitBotMessages(convId, filter).catch((error: unknown) =>
+          report("emitting items", error),
+        ),
       );
     };
     return {
       submission: (record) => {
-        void messages
-          .noteSubmission(convId, record)
-          .then((exchangeId) => {
-            // A relay that ended can add a status item with no entry of its own,
-            // so the exchange's items are re-read rather than waited for.
-            if (exchangeId !== undefined) {
-              emitFor((item) => item.botMessage.exchangeId === exchangeId);
-            }
-          })
-          .catch((error: unknown) => report("recording a submission", error));
+        void this.trackHook(() =>
+          messages
+            .noteSubmission(convId, record)
+            .then((exchangeId) => {
+              // A relay that ended can add a status item with no entry of its own,
+              // so the exchange's items are re-read rather than waited for.
+              if (exchangeId !== undefined) {
+                emitFor((item) => item.botMessage.exchangeId === exchangeId);
+              }
+            })
+            .catch((error: unknown) => report("recording a submission", error)),
+        );
       },
       entry: (entry) => {
         // Only an input that could be a bot message is looked up at all; the
@@ -1455,10 +1526,12 @@ export class DaemonCore {
       resync: () => {
         // The attach snapshot and an overflow both land here: the app is sent the
         // chat's items again, because the batches it missed are gone.
-        void this.emitBotMessages(convId).catch((error: unknown) =>
-          report("emitting items", error),
+        void this.trackHook(() =>
+          this.emitBotMessages(convId).catch((error: unknown) => report("emitting items", error)),
         );
-        void messages.reconcile().catch((error: unknown) => report("reconciling exchanges", error));
+        void this.trackHook(() =>
+          messages.reconcile().catch((error: unknown) => report("reconciling exchanges", error)),
+        );
       },
     };
   }
@@ -1466,8 +1539,8 @@ export class DaemonCore {
   /**
    * The routine outcome follower of one bot, or undefined without routines.
    *
-   * Both calls are handed off and never awaited: they run inside pi-durable's
-   * event delivery, so waiting here — especially for a routine operation's serial
+   * Both calls are handed off and never awaited: they run from the watcher's
+   * drain loop, so waiting here — especially for a routine operation's serial
    * queue — would hold back every protocol event of the bot.  Failures are logged
    * and left to the next reconciliation, which re-derives outcomes from the
    * durable submissions, so nothing is lost by dropping one.
@@ -1483,14 +1556,16 @@ export class DaemonCore {
     };
     return {
       submission: (record) => {
-        void routines
-          .noteSubmission(convId, record)
-          .catch((error: unknown) => report("recording a run outcome", error));
+        void this.trackHook(() =>
+          routines
+            .noteSubmission(convId, record)
+            .catch((error: unknown) => report("recording a run outcome", error)),
+        );
       },
       resync: () => {
-        void routines
-          .reconcile(convId)
-          .catch((error: unknown) => report("reconciling runs", error));
+        void this.trackHook(() =>
+          routines.reconcile(convId).catch((error: unknown) => report("reconciling runs", error)),
+        );
       },
     };
   }
@@ -1507,7 +1582,7 @@ function trimmedField(value: unknown): string | undefined {
 
 /** One routine as the protocol reports it: derived summary, ISO times, no internals. */
 function routineInfo(routine: RoutineRecord): RoutineInfo {
-  return {
+  const info: RoutineInfo = {
     id: routine.id,
     name: routine.name,
     instruction: routine.instruction,
@@ -1517,6 +1592,8 @@ function routineInfo(routine: RoutineRecord): RoutineInfo {
     nextAt: routine.nextAt > 0 ? new Date(routine.nextAt).toISOString() : null,
     runs: routine.runs.map(runInfo),
   };
+  if (routine.pausedReason) info.pausedReason = routine.pausedReason;
+  return info;
 }
 
 /** One run: fixed status and reason codes only, never upstream text. */
@@ -1625,6 +1702,11 @@ function historyItemOf(entry: EntryRecord): MessageInfo | undefined {
   }
   if (AssistantEntry.is(entry)) {
     const assistantMsg = entry.model[0] as AssistantMessage;
+    // A crash, retry or compaction persists aborted and errored entries: they were
+    // never an answer, live or on reopen.
+    if (assistantMsg.stopReason === "aborted" || assistantMsg.stopReason === "error") {
+      return undefined;
+    }
     const text = extractAssistantText(assistantMsg);
     // Omit NO_REPLY sentinel messages from history.
     if (!text || text.trim() === NO_REPLY) return undefined;

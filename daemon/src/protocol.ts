@@ -278,6 +278,8 @@ export type RoutineInfo = {
   done: boolean;
   /** ISO 8601 of the next run, or null when there is none (paused, done). */
   nextAt: string | null;
+  /** Present when Hydra paused the routine because its runner stopped after repeated failures. */
+  pausedReason?: "faulted";
   /** Newest last; bounded by the daemon. */
   runs: RoutineRunInfo[];
 };

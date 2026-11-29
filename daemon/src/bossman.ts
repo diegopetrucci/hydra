@@ -33,7 +33,7 @@ import type {
   ToolExecutionResult,
   ToolRegistration,
 } from "@earendil-works/pi-durable";
-import type { Context } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 import type { BotRosterHost } from "./bot-discovery.js";
 import { latestUserInputIsHuman } from "./user-input.js";
 

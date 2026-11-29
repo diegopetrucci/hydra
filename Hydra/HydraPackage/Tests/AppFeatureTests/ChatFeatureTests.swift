@@ -440,6 +440,56 @@ struct ChatFeatureTests {
         }
     }
 
+    @Test("idle without a completion removes the stale streaming bubble")
+    func idleRemovesStaleStreamingBubble() async {
+        let streamingID = "msg-stream-stale"
+        var initialState = ChatFeature.State(botID: "1", botName: "Helper")
+        initialState.isHistoryLoading = false
+        initialState.isStreaming = true
+        initialState.activity = .thinking
+        initialState.messages = [ChatMessage.streaming(streamingID: streamingID, now: fixedDate)]
+
+        let store = TestStore(initialState: initialState) {
+            ChatFeature()
+        }
+        await store.send(.activityChanged(.idle)) {
+            $0.activity = .idle
+            $0.isStreaming = false
+            $0.messages = []
+        }
+    }
+
+    @Test("streaming, completed, then idle keeps the completed message")
+    func idleKeepsCompletedMessage() async {
+        let streamingID = "msg-stream-kept"
+        let finalMessage = Message(
+            id: "56",
+            role: "assistant",
+            text: "Done!",
+            createdAt: Date(timeIntervalSince1970: 1_700_000_100)
+        )
+        var initialState = ChatFeature.State(botID: "1", botName: "Helper")
+        initialState.isHistoryLoading = false
+        initialState.activity = .thinking
+
+        let store = TestStore(initialState: initialState) {
+            ChatFeature()
+        } withDependencies: {
+            $0.date.now = fixedDate
+        }
+        await store.send(.messageStarted(messageID: streamingID)) {
+            $0.isStreaming = true
+            $0.messages = [ChatMessage.streaming(streamingID: streamingID, now: fixedDate)]
+        }
+        await store.send(.messageCompleted(messageID: streamingID, message: finalMessage)) {
+            $0.isStreaming = false
+            $0.messages = [ChatMessage.from(finalMessage)]
+        }
+        await store.send(.activityChanged(.idle)) {
+            $0.activity = .idle
+        }
+    }
+
     // MARK: - Stop
 
     @Test("stopButtonTapped calls botsStop")

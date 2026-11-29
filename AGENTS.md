@@ -18,7 +18,7 @@ Hydra/
 ## Rules
 
 - **Models.** All model and provider setup stays in `daemon/src/models.ts`.
-- **Dependency pin.** `@earendil-works/pi-durable`, `pi-ai`, `chord`, `pi-tui` and `pi-mcp` are pinned exactly to `1.2.0`.
+- **Dependency pin.** `@earendil-works/pi-durable`, `pi-ai`, `chord`, `pi-tui` and `pi-mcp` are pinned exactly to `1.7.0`.
 - **Protocol.** The daemon's stdout carries protocol lines only; logs go to stderr.
 - **Base system prompt.** Every bot receives the identity/tone prompt defined in `daemon/src/system-prompt.ts` (`hydraExtension`), installed before the web-tools extension so it leads the rendered system prompt.
 - **Before writing Swift.** Read `.agents/skills/pfw-pfw/SKILL.md`, then the relevant `pfw-*` skills (Swift 6, TCA, Swift Testing).
@@ -42,14 +42,18 @@ For full validation, follow `VALIDATING.md`.
 All commands run from `daemon/`.
 
 ```bash
+# Requires Node >=22.23.4 <23 || >=24.22.1 <25 || >=26.12.1 <27 (patched October 2026).
 # Install dependencies (once, or after package.json changes)
 npm ci
 
 # Type-check
 npm run typecheck
 
+# Build before tests (runtime checks exercise the built bootstrap)
+npm run build
+
 # Run tests (no network; uses pi-ai faux provider)
-npm test
+PI_CODING_AGENT_DIR="$(mktemp -d)" npm test
 
 # Lint with oxlint (warnings denied)
 npm run lint
@@ -62,7 +66,7 @@ npm run format:check
 
 # Build the bundled daemon binary
 npm run build
-# → dist/daemon.mjs
+# → dist/daemon.mjs plus the required sibling daemon.js implementation
 
 # Run the daemon (reads JSON-lines on stdin, writes JSON-lines on stdout)
 # Data dir defaults to ~/Library/Application Support/Hydra/
@@ -105,7 +109,8 @@ cd HydraPackage && swift test
 
 > **Signing note**: automatic signing (team L746MNXFYJ). No extra flags needed for local builds.
 > **Node path**: resolved from `HYDRA_NODE` env var, then UserDefaults key `HYDRA_NODE`,
-> then `/opt/homebrew/bin/node`, then `/usr/local/bin/node`.
+> then `/opt/homebrew/bin/node`, then `/usr/local/bin/node`. The daemon rejects
+> versions outside `>=22.23.4 <23 || >=24.22.1 <25 || >=26.12.1 <27`; see `VALIDATING.md`.
 > **Daemon path**: resolved from `HYDRA_DAEMON` env var, else derived from `#filePath` at
 > build time → `<repo>/daemon/dist/daemon.mjs`. Run `npm run build` in `daemon/` first.
 

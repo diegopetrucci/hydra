@@ -5,7 +5,7 @@ Version `1`.
 ## Transport
 
 Newline-delimited JSON over **stdin** (requests) and **stdout** (results and events).
-One message per line.  All diagnostic/log output goes to **stderr**.
+One message per line. All diagnostic/log output goes to **stderr**.
 
 ## Message shapes
 
@@ -15,7 +15,7 @@ One message per line.  All diagnostic/log output goes to **stderr**.
 { "id": "<string>", "type": "<command>", ...params }
 ```
 
-`id` must be a non-empty **string**.  Requests with a missing or non-string `id` are
+`id` must be a non-empty **string**. Requests with a missing or non-string `id` are
 rejected with `{id: null, type: "error", error: {"code": "bad_request", "message": "..."}}` and are not dispatched.
 
 ### Result (daemon → client)
@@ -31,6 +31,7 @@ rejected with `{id: null, type: "error", error: {"code": "bad_request", "message
 ```
 
 `id` is `null` when:
+
 - the request line is not valid JSON (`parse_error`), or
 - the request `id` field is missing or is not a string (`bad_request`).
 
@@ -51,22 +52,36 @@ Events are emitted at any time; they are not responses to a specific request.
 Identify the daemon.
 
 **Request**
+
 ```json
 { "id": "1", "type": "hello" }
 ```
 
 **Result**
+
 ```json
 {
   "protocolVersion": "1",
   "daemonVersion": "0.1.0",
   "tools": [
-    "web_search", "fetch_content", "get_search_content",
-    "watch_ci", "stop_watching_ci",
-    "create_routine", "update_routine", "list_routines",
-    "pause_routine", "resume_routine", "delete_routine",
-    "remember", "update_memory", "forget",
-    "list_bots", "describe_bot", "message_bot", "create_bot"
+    "web_search",
+    "fetch_content",
+    "get_search_content",
+    "watch_ci",
+    "stop_watching_ci",
+    "create_routine",
+    "update_routine",
+    "list_routines",
+    "pause_routine",
+    "resume_routine",
+    "delete_routine",
+    "remember",
+    "update_memory",
+    "forget",
+    "list_bots",
+    "describe_bot",
+    "message_bot",
+    "create_bot"
   ]
 }
 ```
@@ -88,11 +103,13 @@ listed, so no picker appears. The model is `BOT_MODEL` in `daemon/src/models.ts`
 (`anthropic/claude-sonnet-5-5` today).
 
 **Request**
+
 ```json
 { "id": "1", "type": "models.list" }
 ```
 
 **Result** – array of model descriptors:
+
 ```json
 [
   {
@@ -151,11 +168,13 @@ like a bot created while signed out.
 List all bots.
 
 **Request**
+
 ```json
 { "id": "1", "type": "bots.list" }
 ```
 
 **Result** – array of bot objects:
+
 ```json
 [
   {
@@ -191,6 +210,7 @@ it is `false` for every bot `bots.create` makes.
 Create a new bot backed by a fresh pi-durable conversation.
 
 **Request**
+
 ```json
 {
   "id": "1",
@@ -210,13 +230,14 @@ the bot on it; any other model is rejected with `bad_request`.
 `primary` is always `false`: only the daemon creates the primary bot.
 
 **Side-effects**:
+
 1. Emits a `bot.updated` event immediately.
 2. **Intro turn** (signed-in only): if the provider has usable credentials, the
    daemon automatically submits an intro prompt so the bot introduces itself.
    The app receives `message.started`, `message.delta`, and `message.completed`
    events — and `bot.activity` events — for the new bot with **no** preceding
-   `bots.send`.  The trigger message is hidden: it never appears in
-   `bots.history` results.  When the provider has no credentials the intro is
+   `bots.send`. The trigger message is hidden: it never appears in
+   `bots.history` results. When the provider has no credentials the intro is
    silently skipped; no `bot.error` is emitted.
 
 ---
@@ -226,11 +247,13 @@ the bot on it; any other model is rejected with `bad_request`.
 Retrieve the text-only message history of a bot.
 
 **Request**
+
 ```json
 { "id": "1", "type": "bots.history", "botId": "2" }
 ```
 
 **Result** – array of message objects, oldest first:
+
 ```json
 [
   {
@@ -290,6 +313,7 @@ distinction between a bot's message and the bot's own reply.
 Send a user message to a bot.
 
 **Request**
+
 ```json
 {
   "id": "1",
@@ -305,6 +329,7 @@ submitting the same `clientMessageId` twice delivers the message exactly once.
 If the bot is busy, the message is queued as a follow-up.
 
 **Result**
+
 ```json
 { "accepted": true }
 ```
@@ -314,7 +339,7 @@ The response is returned immediately; actual streaming events follow asynchronou
 **Auth failure** – if the provider has no usable credential (no stored credential,
 no ambient env var, or a failed OAuth refresh), `bots.send` returns
 `{ "accepted": false }` and immediately emits a `bot.error` event with
-`code: "auth_required"`.  The app should show a login prompt rather than
+`code: "auth_required"`. The app should show a login prompt rather than
 retrying the send.
 
 ```json
@@ -334,11 +359,13 @@ retrying the send.
 Abort the current bot reply.
 
 **Request**
+
 ```json
 { "id": "1", "type": "bots.stop", "botId": "2" }
 ```
 
 **Result**
+
 ```json
 { "stopped": true }
 ```
@@ -347,14 +374,16 @@ Abort the current bot reply.
 
 ### `auth.status`
 
-Report the configured credential for each known provider.  Never returns secrets.
+Report the configured credential for each known provider. Never returns secrets.
 
 **Request**
+
 ```json
 { "id": "1", "type": "auth.status" }
 ```
 
 **Result**
+
 ```json
 {
   "providers": [
@@ -369,6 +398,7 @@ Report the configured credential for each known provider.  Never returns secrets
 
 `type` is `"oauth"`, `"api_key"`, or `null` (not configured).  
 `source` indicates how the credential is resolved:
+
 - `"stored"` – a credential is persisted in `credentials.json`.
 - `"env"` – the provider reads an environment variable (e.g. `ANTHROPIC_API_KEY`); nothing is stored on disk.
 
@@ -378,9 +408,9 @@ Report the configured credential for each known provider.  Never returns secrets
 
 ### `auth.login`
 
-Start an interactive login flow.  Returns a `loginId` immediately; subsequent
+Start an interactive login flow. Returns a `loginId` immediately; subsequent
 events (`auth.url`, `auth.prompt`, `auth.completed` / `auth.failed`) are emitted
-asynchronously.  The daemon **never** opens the browser — it emits `auth.url` so
+asynchronously. The daemon **never** opens the browser — it emits `auth.url` so
 the app can open it.
 
 A successful login is credentials arriving for the first time in the usual case,
@@ -388,13 +418,15 @@ so BOSSMAN introduces itself now if it never has (see
 [The primary bot](#the-primary-bot-bossman)).
 
 **Request**
+
 ```json
 { "id": "1", "type": "auth.login", "providerId": "anthropic", "loginType": "oauth" }
 ```
 
-`loginType` is optional and defaults to `"oauth"`.  Accepted values: `"oauth"` \| `"api_key"`.
+`loginType` is optional and defaults to `"oauth"`. Accepted values: `"oauth"` \| `"api_key"`.
 
 **Result**
+
 ```json
 { "loginId": "<uuid>" }
 ```
@@ -406,11 +438,19 @@ so BOSSMAN introduces itself now if it never has (see
 Respond to a pending `auth.prompt` event.
 
 **Request**
+
 ```json
-{ "id": "1", "type": "auth.respond", "loginId": "<uuid>", "promptId": "<uuid>", "value": "user-input" }
+{
+  "id": "1",
+  "type": "auth.respond",
+  "loginId": "<uuid>",
+  "promptId": "<uuid>",
+  "value": "user-input"
+}
 ```
 
 **Result**
+
 ```json
 { "accepted": true }
 ```
@@ -419,14 +459,16 @@ Respond to a pending `auth.prompt` event.
 
 ### `auth.cancel`
 
-Cancel an in-flight login.  Emits `auth.failed` as a side-effect.
+Cancel an in-flight login. Emits `auth.failed` as a side-effect.
 
 **Request**
+
 ```json
 { "id": "1", "type": "auth.cancel", "loginId": "<uuid>" }
 ```
 
 **Result**
+
 ```json
 { "cancelled": true }
 ```
@@ -435,18 +477,20 @@ Cancel an in-flight login.  Emits `auth.failed` as a side-effect.
 
 ### `auth.setApiKey`
 
-Persist an API key for a provider.  The key is stored in `credentials.json`
+Persist an API key for a provider. The key is stored in `credentials.json`
 (mode 0600); it is never echoed back in any response or event.
 
 **Side-effect**: BOSSMAN introduces itself if it never has and this is its first
 credentials (see [The primary bot](#the-primary-bot-bossman)).
 
 **Request**
+
 ```json
 { "id": "1", "type": "auth.setApiKey", "providerId": "anthropic", "apiKey": "sk-…" }
 ```
 
 **Result**
+
 ```json
 { "stored": true }
 ```
@@ -458,11 +502,13 @@ credentials (see [The primary bot](#the-primary-bot-bossman)).
 Remove the stored credential for a provider.
 
 **Request**
+
 ```json
 { "id": "1", "type": "auth.logout", "providerId": "anthropic" }
 ```
 
 **Result**
+
 ```json
 { "loggedOut": true }
 ```
@@ -475,15 +521,22 @@ List the MCP connectors. The list is fixed (`sentry`, `notion`, `swarmia`, `ampl
 account: every bot can use every connected connector.
 
 **Request**
+
 ```json
 { "id": "1", "type": "connectors.list" }
 ```
 
 **Result**
+
 ```json
 [
   { "id": "sentry", "name": "Sentry", "status": "connected" },
-  { "id": "notion", "name": "Notion", "status": "signed_out", "error": "Sign-in timed out. Try again." }
+  {
+    "id": "notion",
+    "name": "Notion",
+    "status": "signed_out",
+    "error": "Sign-in timed out. Try again."
+  }
 ]
 ```
 
@@ -503,11 +556,13 @@ Only one sign-in runs at a time. A sign-in with no browser callback within 5 min
 returns the connector to `signed_out` with an error.
 
 **Request**
+
 ```json
 { "id": "1", "type": "connectors.signIn", "connectorId": "sentry" }
 ```
 
 **Result**
+
 ```json
 { "accepted": true }
 ```
@@ -523,11 +578,13 @@ is in use), `sign_in_failed`.
 Delete the stored credentials for a connector and close its connection.
 
 **Request**
+
 ```json
 { "id": "1", "type": "connectors.signOut", "connectorId": "sentry" }
 ```
 
 **Result**
+
 ```json
 { "signedOut": true }
 ```
@@ -549,12 +606,12 @@ recurring interval of at least 5 minutes.
 
 Rules:
 
-| `kind` | Fields | Meaning |
-|---|---|---|
-| `every` | `minutes` | Repeats at a fixed interval, at least 5 minutes. |
-| `weekly` | `days` (0 = Sunday … 6 = Saturday), `time` `"HH:MM"` | Runs on those weekdays at that time. |
-| `monthly` | `day` (1–28), `time` `"HH:MM"` | Runs on that day of each month. |
-| `once` | `at` (epoch ms, `"HH:MM"` or `"YYYY-MM-DDTHH:MM"`) | Runs a single time, then stays listed as done. |
+| `kind`    | Fields                                               | Meaning                                          |
+| --------- | ---------------------------------------------------- | ------------------------------------------------ |
+| `every`   | `minutes`                                            | Repeats at a fixed interval, at least 5 minutes. |
+| `weekly`  | `days` (0 = Sunday … 6 = Saturday), `time` `"HH:MM"` | Runs on those weekdays at that time.             |
+| `monthly` | `day` (1–28), `time` `"HH:MM"`                       | Runs on that day of each month.                  |
+| `once`    | `at` (epoch ms, `"HH:MM"` or `"YYYY-MM-DDTHH:MM"`)   | Runs a single time, then stays listed as done.   |
 
 Every routine lists a derived `whenSummary` (e.g. `"every 30 minutes"`); the
 app never sends or edits it. A one-off set to a local time that a clock change
@@ -570,11 +627,13 @@ refused with `already_queued` while one is queued.
 List one bot's routines, newest run last, each with its recent runs.
 
 **Request**
+
 ```json
 { "id": "1", "type": "routines.list", "botId": "2" }
 ```
 
 **Result**
+
 ```json
 {
   "routines": [
@@ -602,6 +661,7 @@ List one bot's routines, newest run last, each with its recent runs.
 ```
 
 - `nextAt` is `null` when the routine has no future run (paused, or done).
+- `pausedReason` is present only as `"faulted"`: the routine's runner stopped after repeated failures and Hydra paused it. Nothing restarts it; resuming starts a new runner.
 - `runs[].trigger` is `"scheduled"` or `"manual"` (Run Now).
 - `runs[].status` is `"queued"`, `"running"`, `"replied"`, `"quiet"`, `"failed"`
   or `"missed"`. `replied` only means the bot answered; it never claims the work
@@ -621,11 +681,13 @@ Resuming plans the next run from now. A one-off that has already run cannot be
 resumed (`done`); create a new one instead.
 
 **Request**
+
 ```json
 { "id": "2", "type": "routines.setActive", "botId": "2", "routineId": "r1", "active": false }
 ```
 
 **Result**
+
 ```json
 { "routine": { "...": "as in routines.list" } }
 ```
@@ -645,11 +707,19 @@ new run, so a client must not reuse a key it minted long ago: mint one fresh key
 per user action, and reuse it only to retry that same request.
 
 **Request**
+
 ```json
-{ "id": "3", "type": "routines.runNow", "botId": "2", "routineId": "r1", "clientRunId": "6F0C2A1B-4E1D-4E0A-9B3E-1C7A5C2D9F10" }
+{
+  "id": "3",
+  "type": "routines.runNow",
+  "botId": "2",
+  "routineId": "r1",
+  "clientRunId": "6F0C2A1B-4E1D-4E0A-9B3E-1C7A5C2D9F10"
+}
 ```
 
 **Result**
+
 ```json
 { "runId": "m-6F0C2A1C-…", "status": "queued" }
 ```
@@ -665,11 +735,13 @@ for — deleted already, or another bot's — reports `removed: false` and chang
 nothing, including no other bot's routines.
 
 **Request**
+
 ```json
 { "id": "4", "type": "routines.delete", "botId": "2", "routineId": "r1" }
 ```
 
 **Result**
+
 ```json
 { "removed": true }
 ```
@@ -686,14 +758,14 @@ service refuses), `unavailable` (no routines service).
 Every bot has six tools that drive the same service; the model calls them, the
 app does not:
 
-| Tool | Arguments | Consent |
-|---|---|---|
-| `create_routine` | `name`, `instruction`, `kind` + that kind's fields | needs a human message |
+| Tool             | Arguments                                                      | Consent               |
+| ---------------- | -------------------------------------------------------------- | --------------------- |
+| `create_routine` | `name`, `instruction`, `kind` + that kind's fields             | needs a human message |
 | `update_routine` | `routineId`, and any of `name`, `instruction`, `kind` + fields | needs a human message |
-| `list_routines` | none | always allowed |
-| `pause_routine` | `routineId` | always allowed |
-| `resume_routine` | `routineId` | needs a human message |
-| `delete_routine` | `routineId` | always allowed |
+| `list_routines`  | none                                                           | always allowed        |
+| `pause_routine`  | `routineId`                                                    | always allowed        |
+| `resume_routine` | `routineId`                                                    | needs a human message |
+| `delete_routine` | `routineId`                                                    | always allowed        |
 
 **Consent-first rule.** `create_routine`, `update_routine` and `resume_routine`
 only run when the conversation's latest user-role input is a real user message.
@@ -710,9 +782,9 @@ able to stop what it started. `list_routines`, and `pause_routine`/
 Every bot is offered two read-only tools that describe the user's bots, from one
 small extension selected for every bot's conversation, BOSSMAN included:
 
-| Tool | Arguments | Consent |
-|---|---|---|
-| `list_bots` | none | always allowed |
+| Tool           | Arguments      | Consent        |
+| -------------- | -------------- | -------------- |
+| `list_bots`    | none           | always allowed |
 | `describe_bot` | `id` or `name` | always allowed |
 
 Both only read, so they answer in any turn — a routine run, a CI wake, the intro
@@ -735,6 +807,7 @@ characters, that `describe_bot` has the full text, and that no bot can see
 another bot's chats or memory. It works in any turn.
 
 **Result**
+
 ```
 - BOSSMAN (main bot): (no instructions)
 - Deploy watcher: Watch the deploy pipeline and report failures.
@@ -773,6 +846,7 @@ that no bot can see another bot's chats or memory. An empty name is refused with
 names.
 
 **Result**
+
 ```
 Bot: Deploy watcher
 Instructions:
@@ -793,8 +867,8 @@ The main bot, BOSSMAN, has one more tool that no other bot is offered, and a
 conversation selects the extension that carries them; every other bot keeps
 every other extension and tool.
 
-| Tool | Arguments | Consent |
-|---|---|---|
+| Tool         | Arguments              | Consent                                  |
+| ------------ | ---------------------- | ---------------------------------------- |
 | `create_bot` | `name`, `instructions` | main bot only, and needs a human message |
 
 `create_bot` creates a bot the same way `bots.create` does: it gets the normal
@@ -812,8 +886,8 @@ consent-first rule above: a routine run, a CI wake or the intro proposes the bot
 
 Every bot may send one message to another bot, BOSSMAN included:
 
-| Tool | Arguments | Consent |
-|---|---|---|
+| Tool          | Arguments                 | Consent                       |
+| ------------- | ------------------------- | ----------------------------- |
 | `message_bot` | `id` or `name`, `message` | needs a turn a person started |
 
 `message_bot` delivers the message into the other bot's own chat, where that bot
@@ -904,12 +978,12 @@ text.
 
 `botMessage.kind` has four values:
 
-| `kind` | Whose chat | `text` |
-|---|---|---|
-| `sent` | the sending bot's | the message as it was sent |
-| `request` | the receiving bot's | the message as the sender wrote it |
-| `reply` | the sending bot's | the answer that came back, cut at 4,000 characters |
-| `status` | the sending bot's | why there is no reply to relay |
+| `kind`    | Whose chat          | `text`                                             |
+| --------- | ------------------- | -------------------------------------------------- |
+| `sent`    | the sending bot's   | the message as it was sent                         |
+| `request` | the receiving bot's | the message as the sender wrote it                 |
+| `reply`   | the sending bot's   | the answer that came back, cut at 4,000 characters |
+| `status`  | the sending bot's   | why there is no reply to relay                     |
 
 A send in the sender's own chat — the "Messaged <bot>" row — carries the message
 as it was sent, and the assistant entry the call was made in:
@@ -942,22 +1016,22 @@ The rank only ever compares items of one entry, so it is not a chat-wide orderin
 across entries the entry id decides.
 
 - `request`, `reply` and `status` are anchored to the input pi-durable placed for
-them — the delivery in the receiving bot's chat, the report or notice in the
-sending bot's. Those inputs are marked triggers, so their entry shows no message of
-its own and the item is everything that entry contributes.
+  them — the delivery in the receiving bot's chat, the report or notice in the
+  sending bot's. Those inputs are marked triggers, so their entry shows no message of
+  its own and the item is everything that entry contributes.
 - `sent` is anchored to the **`pi.assistant` entry whose `message_bot` call made
-the send**. The assistant entry that carries a tool call is written in the same
-pi-durable commit that creates the tool task, so it is durable before the tool runs,
-and the tool task's own input names it (`{ kind: "model", assistant, callId }`): the
-daemon records that entry on the exchange when it reserves it, and the item is
-emitted already anchored, keeps that entry for life, and no client ever has to move
-it. Being at that entry is what puts it **after the text the bot wrote before the
-call** — which the assistant entry itself holds, so an entry can show both — and
-**before anything the bot said after it**: the next entry, its tool results and the
-reply are all later. An assistant entry with no text of its own still anchors the
-item, so a send made with no preamble sits where the call was made. The item's
-`createdAt` is that entry's own timestamp, exactly as an input entry gives a
-request or a reply its own.
+  the send**. The assistant entry that carries a tool call is written in the same
+  pi-durable commit that creates the tool task, so it is durable before the tool runs,
+  and the tool task's own input names it (`{ kind: "model", assistant, callId }`): the
+  daemon records that entry on the exchange when it reserves it, and the item is
+  emitted already anchored, keeps that entry for life, and no client ever has to move
+  it. Being at that entry is what puts it **after the text the bot wrote before the
+  call** — which the assistant entry itself holds, so an entry can show both — and
+  **before anything the bot said after it**: the next entry, its tool results and the
+  reply are all later. An assistant entry with no text of its own still anchors the
+  item, so a send made with no preamble sits where the call was made. The item's
+  `createdAt` is that entry's own timestamp, exactly as an input entry gives a
+  request or a reply its own.
 - A send's item exists only when both hold: the delivery was really admitted —
   pi-durable holds the input, or the exchange settled from one — and the chat's
   transcript has the call. A call the transcript does not have (a send made by
@@ -967,30 +1041,30 @@ request or a reply its own.
   with no chat in this daemon settles `failed` with no submission, the tool's error
   being the whole of what the sender was told.
 - The anchor is recorded on the exchange when it is reserved — an optional
-`callEntryId` in the ledger, absent rather than empty — so reading a chat's items
-costs one lookup of that entry and never a walk of the transcript. An exchange
-recorded by an earlier daemon has no such field: it is placed by scanning its
-**sender's** chat once per read (keyed by the call id, newest first, resolved by the
-send's own time), and its item is identical to one placed from the field. That scan
-is never made for the receiving bot's chat, which shows no send at all. No migration
-is needed for the field either, in either direction: a record that has it reads the
-same in an older daemon as one that does not.
+  `callEntryId` in the ledger, absent rather than empty — so reading a chat's items
+  costs one lookup of that entry and never a walk of the transcript. An exchange
+  recorded by an earlier daemon has no such field: it is placed by scanning its
+  **sender's** chat once per read (keyed by the call id, newest first, resolved by the
+  send's own time), and its item is identical to one placed from the field. That scan
+  is never made for the receiving bot's chat, which shows no send at all. No migration
+  is needed for the field either, in either direction: a record that has it reads the
+  same in an older daemon as one that does not.
 - An item with no entry at all — a status whose input never reached the transcript
-— is placed by its `createdAt` among the entry-anchored items: before the first
-message with a strictly greater `createdAt`. A client reproducing this must place
-an unanchored item by that comparison, and an anchored one at its entry.
+  — is placed by its `createdAt` among the entry-anchored items: before the first
+  message with a strictly greater `createdAt`. A client reproducing this must place
+  an unanchored item by that comparison, and an anchored one at its entry.
 
 A status is written for every ending the sender has to be told about, in fixed
 text and the recipient's name only — never a provider's or connector's error:
 
-| Ending | `text` |
-|---|---|
-| the recipient had nothing to say | `Bob had nothing to add.` |
-| the recipient's run failed | `Bob couldn't answer that.` |
-| the recipient was stopped | `Bob was stopped before it answered.` |
-| the delivery expired | `Bob didn't get to that message in time.` |
-| the recipient no longer exists | `Bob isn't available in Hydra any more.` |
-| the sender's relay never ran | `Bob replied, but the reply couldn't be passed on.` |
+| Ending                           | `text`                                              |
+| -------------------------------- | --------------------------------------------------- |
+| the recipient had nothing to say | `Bob had nothing to add.`                           |
+| the recipient's run failed       | `Bob couldn't answer that.`                         |
+| the recipient was stopped        | `Bob was stopped before it answered.`               |
+| the delivery expired             | `Bob didn't get to that message in time.`           |
+| the recipient no longer exists   | `Bob isn't available in Hydra any more.`            |
+| the sender's relay never ran     | `Bob replied, but the reply couldn't be passed on.` |
 
 A quiet ending shows as its status item; the `NO_REPLY` sentinel itself is still
 filtered everywhere. When the sender's relay of an answer fails, the reply item
@@ -1047,11 +1121,13 @@ their transcripts either.
 Read one bot's memory and the shared about-you fields, with both revisions.
 
 **Request**
+
 ```json
 { "id": "1", "type": "memory.list", "botId": "2" }
 ```
 
 **Result**
+
 ```json
 {
   "entries": [
@@ -1093,11 +1169,13 @@ Forget one of a bot's memory entries. It stops being carried into future
 prompts; the chat messages and history that produced it stay (see above).
 
 **Request**
+
 ```json
 { "id": "2", "type": "memory.forget", "botId": "2", "entryId": "3" }
 ```
 
 **Result**
+
 ```json
 { "removed": true }
 ```
@@ -1109,11 +1187,13 @@ clearing a field that is already empty succeeds with `cleared: false` and change
 nothing, and reports no event.
 
 **Request**
+
 ```json
 { "id": "3", "type": "aboutYou.clear", "field": "workingHours" }
 ```
 
 **Result**
+
 ```json
 { "cleared": true }
 ```
@@ -1137,9 +1217,9 @@ installed and logged in). Polls once a minute and wakes the bot with a hidden
 summary of everything currently failing). One watcher per bot. Subject to the
 consent-first rule described under "Routine bot tools".
 
-| Argument | Type | Required | Description |
-|---|---|---|---|
-| `include_logs` | boolean | | Stored for opt-in failed-job logs. |
+| Argument       | Type    | Required | Description                        |
+| -------------- | ------- | -------- | ---------------------------------- |
+| `include_logs` | boolean |          | Stored for opt-in failed-job logs. |
 
 ### `stop_watching_ci`
 
@@ -1159,11 +1239,11 @@ events as a `bots.send` turn:
 - `message.completed`
 - `bot.updated`
 
-**No `bots.send` request is involved.**  Routine turns appear as `message.*` events
+**No `bots.send` request is involved.** Routine turns appear as `message.*` events
 and are stored in the bot's conversation history like any other turn; `origin` on
 those events is `routine`, so a client that wants to can tell them apart without
-changing anything it already does.  The hidden trigger message is
-filtered out of `bots.history` results.  A run that replies `NO_REPLY` (or posts
+changing anything it already does. The hidden trigger message is
+filtered out of `bots.history` results. A run that replies `NO_REPLY` (or posts
 no text) produces no `message.*` events at all, so the app shows nothing and
 notifies nobody.
 
@@ -1187,7 +1267,7 @@ When the daemon sees this sentinel:
 - `bot.activity` still transitions back to `idle` as normal.
 
 This lets a bot decline to reply to a routine run (or any other trigger)
-without surfacing noise in the UI.  The app needs no change; unread counts and
+without surfacing noise in the UI. The app needs no change; unread counts and
 notifications are driven by `message.completed`, which is simply absent.
 
 A `NO_REPLY` answer to another bot's delivery still ends that exchange: the
@@ -1201,12 +1281,12 @@ anywhere — not into history, not into a bubble — and the quiet run still emi
 ## Events
 
 Events are emitted for **every** assistant message in **every** bot conversation,
-not only replies to `bots.send`.  Future proactive messages require no protocol change.
+not only replies to `bots.send`. Future proactive messages require no protocol change.
 
 ### `bot.updated`
 
 Emitted when a bot's metadata changes (creation, last-message update, the creation
-of BOSSMAN at startup).  The `bot` object is the `bots.list` shape, `primary`
+of BOSSMAN at startup). The `bot` object is the `bots.list` shape, `primary`
 included.
 
 ```json
@@ -1231,7 +1311,7 @@ Emitted when the model starts generating a new assistant message.
 }
 ```
 
-`messageId` is a transient streaming id.  Use it to correlate `message.delta` and
+`messageId` is a transient streaming id. Use it to correlate `message.delta` and
 `message.completed` events for the same generation.
 
 `origin` says who started the run this message belongs to, and is described under
@@ -1276,7 +1356,7 @@ Emitted when the assistant message is fully committed to storage.
 - **`messageId`** – streaming id, matches the `message.started` / `message.delta` events
   for this generation.
 - **`message.id`** – durable entry id; the same value returned by `bots.history` for this
-  message.  Numeric string assigned by the pi-durable storage layer.
+  message. Numeric string assigned by the pi-durable storage layer.
 - **`message.createdAt`** – ISO 8601 timestamp from the committed pi-ai `AssistantMessage`.
 - **`origin`** – who started the run: `person`, `routine`, `ci`, `intro`,
   `botRequest` or `botReply`. Every assistant message of one run carries the same
@@ -1286,14 +1366,14 @@ Emitted when the assistant message is fully committed to storage.
 under — never from what the model wrote, and it is restored from that state when a
 watcher attaches or overflows mid-run.
 
-| `origin` | Started by | Should a notification follow? |
-|---|---|---|
-| `person` | the user's own message | yes |
-| `routine` | one of the bot's routines, scheduled or Run Now | yes |
-| `ci` | a CI watch | yes |
-| `intro` | the bot's first introduction | yes |
-| `botRequest` | a message another bot delivered here | no — nobody asked this chat |
-| `botReply` | another bot's reply or notice arriving here | yes — it is the sender relaying it |
+| `origin`     | Started by                                      | Should a notification follow?      |
+| ------------ | ----------------------------------------------- | ---------------------------------- |
+| `person`     | the user's own message                          | yes                                |
+| `routine`    | one of the bot's routines, scheduled or Run Now | yes                                |
+| `ci`         | a CI watch                                      | yes                                |
+| `intro`      | the bot's first introduction                    | yes                                |
+| `botRequest` | a message another bot delivered here            | no — nobody asked this chat        |
+| `botReply`   | another bot's reply or notice arriving here     | yes — it is the sender relaying it |
 
 The field is **absent** when the daemon cannot tell: a run that was already in
 flight when it attached, or a trigger from a version that no longer has a request
@@ -1390,6 +1470,7 @@ When `activity` is `"tool"`, two additional fields are present:
 ```
 
 `activity` values:
+
 - `"thinking"` – the model is generating a response.
 - `"tool"` – a tool call is in progress; `tool` is the registered tool name and
   `label` is a short human-readable description for the UI:
@@ -1414,10 +1495,11 @@ Emitted when an unrecoverable error occurs during a run.
 ```
 
 `code` values:
+
 - `"auth_required"` – missing or invalid credentials.
 - `"generation_failed"` – other model/generation failure.
 
-`message` is always a stable, user-facing string.  Raw upstream error strings
+`message` is always a stable, user-facing string. Raw upstream error strings
 (HTTP response bodies, provider error details) are never surfaced in this event.
 
 `background` is present and `true` when no person started the run that failed:
@@ -1501,29 +1583,29 @@ bot it is showing, or simply refetches when it next needs the fields.
 
 ## Error codes
 
-| Code | Meaning |
-|---|---|
-| `parse_error` | The request line is not valid JSON. |
-| `bad_request` | The request is missing a required field (including `id`) or has invalid values. |
-| `unknown_command` | The `type` field names a command that does not exist. |
-| `not_found` | The referenced bot or conversation does not exist. |
-| `internal_error` | An unexpected error occurred in the daemon. |
-| `auth_required` | A credential is missing; re-configure and retry. |
-| `unknown_connector` | `connectorId` is not a known connector. |
-| `sign_in_busy` | Another connector sign-in is already pending. |
-| `port_busy` | The connector sign-in callback port (47619) is in use. |
-| `sign_in_failed` | The connector sign-in could not be started. |
-| `unavailable` | Connectors, routines or memory are not available in this daemon. |
-| `already_queued` | The routine already has a run waiting for the chat. |
-| `done` | The routine is a one-off that has already run. |
-| `limit` | The bot already has the maximum number of routines. |
-| `invalid` | The routine definition was refused (e.g. an interval below 5 minutes). |
+| Code                | Meaning                                                                         |
+| ------------------- | ------------------------------------------------------------------------------- |
+| `parse_error`       | The request line is not valid JSON.                                             |
+| `bad_request`       | The request is missing a required field (including `id`) or has invalid values. |
+| `unknown_command`   | The `type` field names a command that does not exist.                           |
+| `not_found`         | The referenced bot or conversation does not exist.                              |
+| `internal_error`    | An unexpected error occurred in the daemon.                                     |
+| `auth_required`     | A credential is missing; re-configure and retry.                                |
+| `unknown_connector` | `connectorId` is not a known connector.                                         |
+| `sign_in_busy`      | Another connector sign-in is already pending.                                   |
+| `port_busy`         | The connector sign-in callback port (47619) is in use.                          |
+| `sign_in_failed`    | The connector sign-in could not be started.                                     |
+| `unavailable`       | Connectors, routines or memory are not available in this daemon.                |
+| `already_queued`    | The routine already has a run waiting for the chat.                             |
+| `done`              | The routine is a one-off that has already run.                                  |
+| `limit`             | The bot already has the maximum number of routines.                             |
+| `invalid`           | The routine definition was refused (e.g. an interval below 5 minutes).          |
 
 ---
 
 ### `auth.url`
 
-Emitted during an OAuth login when the user must visit a URL to authorise.  The
+Emitted during an OAuth login when the user must visit a URL to authorise. The
 daemon never opens the browser; the app receives this event and opens it.
 
 ```json
@@ -1557,7 +1639,7 @@ Informational message from the login flow (e.g. progress or status updates).
 
 ### `auth.prompt`
 
-The login flow requires user input.  Respond with `auth.respond`.
+The login flow requires user input. Respond with `auth.respond`.
 
 ```json
 {
@@ -1604,9 +1686,10 @@ The login flow failed or was cancelled.
 }
 ```
 
-`message` is a stable, user-facing string.  Raw upstream error text (HTTP bodies,
-OAuth token details) is never included.  Possible values:
-- `"Login cancelled"` 
+`message` is a stable, user-facing string. Raw upstream error text (HTTP bodies,
+OAuth token details) is never included. Possible values:
+
+- `"Login cancelled"`
 - `"OAuth authentication failed. Please sign in again."`
 - `"Authentication failed. Check your credentials and try again."`
 - `"Login failed."`

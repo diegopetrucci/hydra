@@ -161,6 +161,11 @@ export type RoutineRecord = {
   runs: RoutineRunRecord[];
   /** The one run that may still be queued; null when there is none. */
   outstanding: OutstandingRun | null;
+  /**
+   * Why the routine is paused when Hydra, not the person, paused it: its runner
+   * faulted (a restart limit or a throw).  Cleared by resume; absent otherwise.
+   */
+  pausedReason?: "faulted";
   /** Fenced but not yet withdrawn; cleared by the operation's final commit. */
   cancelling: PendingCancellation | null;
   /** Fenced for deletion: invisible to the API, removed by the final commit. */
@@ -188,6 +193,7 @@ export const RoutinesDoc: ConversationDocToken<RoutinesDocValue> = defineDoc<Rou
   scope: "conversation",
   history: "latest",
   fork: "current",
+  checkpointWhen: () => false,
   initial: () => ({ routines: {}, nextId: 1, revision: 0 }),
 });
 
@@ -207,11 +213,13 @@ export type RoutineTaskInput = {
 };
 
 /**
- * `sleep` holds only the slot.  `dispatch` holds the immutable payload: the
+ * `sleep` holds only the slot and commits `sleepUntil` it; `wake` is the
+ * post-wait checkpoint (the same slot) where the due-time decision is made.  `dispatch` holds the immutable payload: the
  * exact prompt, requestId, runId and scheduled time committed before admission.
  */
 export type RoutineCheckpoint =
   | { phase: "sleep"; nextAt: number }
+  | { phase: "wake"; nextAt: number }
   | {
       phase: "dispatch";
       runId: string;

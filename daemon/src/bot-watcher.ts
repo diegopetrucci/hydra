@@ -1,29 +1,39 @@
 /**
  * bot-watcher.ts
  *
- * Attaches a pi-durable watchEvents stream to one bot conversation and
- * translates agent events into protocol events emitted via the emit callback.
+ * Follows one bot conversation on pi-durable 1.7.0 and translates its committed
+ * state into protocol events emitted via the emit callback.
+ *
+ * Two synchronous observers only record, into one ordered per-bot queue: the
+ * conversation view (live run, partial text, tool slots, appended entries) and the
+ * daemon's commit router (submissions and non-assistant entries).  One async drain
+ * loop is the only thing that emits events or calls hooks.
  *
  * One BotWatcher per bot is created on startup (for existing bots) and on
  * bots.create. Watchers are long-lived and observe all future activity,
  * including proactive messages.
  */
 
-import type { Context } from "@earendil-works/chord";
-import { watchEvents } from "@earendil-works/pi-durable";
+import type { Context } from "@earendil-works/chord/context";
+import type { Op } from "@earendil-works/chord/delta";
+import type { WatchCall, WatchEnd } from "@earendil-works/chord/watch";
 import type {
-  AgentEvent,
-  AgentEventStream,
+  ConversationId,
+  ConversationView,
+  Cursor,
+  EntryId,
   EntryRecord,
   Harness,
   JsonObject,
+  Observation,
+  Page,
   SubmissionId,
   SubmissionRecord,
-  WatchEnd,
 } from "@earendil-works/pi-durable";
-import type { ConversationId } from "@earendil-works/pi-durable";
 import { describeError } from "./describe-error.js";
 import type { AssistantMessage, TextContent } from "@earendil-works/pi-ai";
+import { CommitRouter } from "./commit-router.js";
+import type { CommitSink, ConversationCommit } from "./commit-router.js";
 import { CONNECTORS } from "./connectors.js";
 import { metaToBotInfo } from "./docs.js";
 import { isBackgroundRequestId, runOriginOfRequestId } from "./markers.js";
@@ -46,10 +56,10 @@ export type GetBotFn = (convId: ConversationId) => StoredBotMeta | undefined;
 /**
  * Durable state the protocol does not carry, reported by reference only.
  *
- * Both hooks run inside pi-durable's event delivery, which awaits this watcher
- * between batches: they must not throw (a throw ends the watch) and must not
- * wait on anything that waits for delivery.  They are therefore synchronous
- * hand-offs, and a listener's own work is the listener's to schedule.
+ * The hooks run from the watcher's drain loop, one bot at a time: they must not
+ * throw (a throw is contained and logged) and must not wait on anything that
+ * waits for this bot's drain.  They are therefore synchronous hand-offs, and a
+ * listener's own work is the listener's to schedule.
  */
 export interface BotEventHooks {
   /** A committed submission record of this bot's conversation, whatever its status. */
@@ -62,9 +72,9 @@ export interface BotEventHooks {
    */
   entry?(entry: EntryRecord): void;
   /**
-   * The stream's state was replaced — the attach snapshot, or an overflow that
-   * collapsed undelivered batches into one snapshot — so an observer who follows
-   * durable state may have missed events and should re-read it.
+   * The watcher's picture was replaced — the attach baseline, or frames dropped
+   * from an overflowing queue — so an observer who follows durable state may have
+   * missed events and should re-read it.
    */
   resync?(): void;
 }
@@ -204,38 +214,177 @@ export type UpdateLastMessageFn = (
 interface InFlight {
   /** Streaming id emitted in message.started and message.delta. */
   messageId: string;
-  /** Accumulated text from text_delta events. */
+  /** Text sent so far (the newest partial that extended it). */
   text: string;
   /**
-   * True while accumulated text (trimmed) is still a prefix of NO_REPLY.
-   * message.started and deltas are suppressed until divergence or message_end.
+   * True while the partial text (trimmed) is still a prefix of NO_REPLY.
+   * message.started and deltas are suppressed until divergence or completion.
    */
   heldBack: boolean;
+  /** A retry's partial stopped extending what was sent: no more deltas for this message. */
+  diverged?: boolean;
   /** Who started the run, once it is known: every message of the run carries it. */
   origin?: MessageOrigin;
 }
 
+/** Whether the assistant message ends in tool calls: the run continues after it. */
+function isToolRound(message: AssistantMessage | undefined): boolean {
+  return message?.content.some((block) => block.type === "toolCall") === true;
+}
+
+// ─── Durable state this watcher reads ────────────────────────────────────────
+
+/** The parts of `pi.live` the watcher reads (`LiveState` in pi-durable, narrowed). */
+interface LiveView {
+  run?: { inputs: number[] };
+  generation?: { attempt?: number; message?: { content?: unknown } };
+  tools?: Array<{ callId: string; name: string; status: string }>;
+  runFailure?: { taskId: number; inputs: number[]; reason: string; detail?: string };
+}
+
+interface InboxView {
+  items?: Array<{ id: number; mode: string }>;
+}
+
+function liveOf(value: ConversationView): LiveView {
+  return (value.docs["pi.live"] ?? {}) as LiveView;
+}
+
+function inboxOf(value: ConversationView): InboxView {
+  return (value.docs["pi.inbox"] ?? {}) as InboxView;
+}
+
+function newestEntryId(value: ConversationView): number {
+  let newest = 0;
+  for (const entry of value.entries) newest = Math.max(newest, Number(entry.id));
+  return newest;
+}
+
+/** A run is new when none was known, or the latched first input is not among the run's inputs. */
+function startsNewRun(key: number | undefined, run: LiveView["run"]): boolean {
+  if (run === undefined || run.inputs.length === 0) return false;
+  return key === undefined || !run.inputs.includes(key);
+}
+
+function isEntryRecord(value: unknown): value is EntryRecord {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "id" in value &&
+    "kind" in value &&
+    typeof value.kind === "string"
+  );
+}
+
+/**
+ * The entries a view frame appended, from its insertion op.  The op carries the
+ * whole commit in id order even when the window then trims it, so a commit larger
+ * than the window loses nothing here.
+ */
+function insertedEntries(ops: readonly Op[]): EntryRecord[] {
+  const inserted: EntryRecord[] = [];
+  for (const op of ops) {
+    if (op[0] !== "p") continue;
+    const path = op[1];
+    if (path.length !== 1 || path[0] !== "entries") continue;
+    for (const value of op[4]) {
+      if (isEntryRecord(value)) inserted.push(value);
+    }
+  }
+  return inserted;
+}
+
+/** Concatenated text blocks of a partial assistant message. */
+function partialText(message: { content?: unknown } | undefined): string {
+  if (!message || !Array.isArray(message.content)) return "";
+  let text = "";
+  for (const block of message.content as Array<{ type?: string; text?: unknown }>) {
+    if (block?.type === "text" && typeof block.text === "string") text += block.text;
+  }
+  return text;
+}
+
+/**
+ * What a frame changes besides streamed text.  Two consecutive queued frames with
+ * the same signature differ only in their partial (or in tool output), so the
+ * newer replaces the older and a slow consumer holds one partial, not hundreds.
+ */
+function frameSignature(value: ConversationView): string {
+  const live = liveOf(value);
+  const inbox = inboxOf(value);
+  return JSON.stringify([
+    newestEntryId(value),
+    live.run?.inputs ?? null,
+    live.runFailure === undefined ? null : [live.runFailure.taskId, live.runFailure.reason],
+    (live.tools ?? []).map((slot) => `${slot.callId}:${slot.status}`),
+    live.generation?.attempt ?? null,
+    (inbox.items ?? []).map((item) => item.id),
+  ]);
+}
+
+/** Queue bound per bot, in frames. */
+const MAX_QUEUE = 512;
+/** Request ids and tool arguments remembered beyond the current run, oldest dropped. */
+const MAX_REMEMBERED = 256;
+
+/** Test seam: shrink the queue bound and the recovery page size; production uses the defaults. */
+export interface WatcherLimits {
+  maxQueue?: number;
+  pageSize?: number;
+}
+
+type QueueItem =
+  /** `inserted`: every entry the commit appended, from the view's insertion op (the window may trim them). */
+  | { kind: "view"; value: ConversationView; inserted: EntryRecord[] }
+  | { kind: "commit"; commit: ConversationCommit }
+  /** Frames were dropped: re-read from the newest view and durable entries. */
+  | { kind: "lost"; value: ConversationView | undefined };
+
+interface RunState {
+  /** The run's first input when it started; later inputs are folded steers. */
+  key: number | undefined;
+  /** Who started it, resolved from durable state; `undefined` when it cannot be told. */
+  origin: Promise<MessageOrigin | undefined>;
+}
+
 export class BotWatcher {
-  private stream?: AgentEventStream;
-  private inFlight?: InFlight;
+  private observation?: Observation<ConversationView>;
+  private router?: CommitRouter;
+  private ownRouter?: CommitRouter;
+  private sink?: CommitSink;
   private stopped = false;
+  protected seeded = false;
+  private readonly queue: QueueItem[] = [];
+  /** Storage reads in flight, joined by `stop()`. */
+  private readonly pending = new Set<Promise<unknown>>();
+  private latestView?: ConversationView;
+  private draining?: Promise<void>;
+  private readonly closedSettled: { settle(end: WatchEnd): void; promise: Promise<WatchEnd> };
+
+  // Synchronous side (touched inside the view observer's `advance`).
+  private syncKey?: number;
+
+  // Reducer state (touched only from the drain loop).
+  private run?: RunState;
+  private inflight?: InFlight;
+  /** Newest entry the view has delivered; entries are found by id, never by position. */
+  private viewCursor = 0;
+  /** Newest entry at attach: older ones are history, reported by resync. */
+  private baseline = 0;
+  private seenFailure?: string;
+  private lastActivity = "idle";
+  private readonly toolArgs = new Map<string, JsonObject>();
   /**
-   * Submission ids of the inputs the current run is processing, or undefined
-   * when no run is known.  A run's inputs are its own admitted inputs plus any
-   * queued submission pi-durable folds in at a tool boundary.
+   * requestId of the submissions this watcher has seen or read, by submission id.
+   * Bounded; an id that falls out is read from storage again.
    */
-  private runInputs?: Set<string>;
-  /**
-   * requestId of every submission record this watcher has seen, by submission id.
-   * Pruned to the current run's inputs, so a long-lived watcher cannot grow it.
-   */
-  private readonly submissionRequestIds = new Map<string, string>();
-  /**
-   * Who started the current run, resolved from durable state.  Unset between runs;
-   * a promise with `undefined` when the daemon cannot tell, so an event never waits
-   * on a failed read and never guesses a person.
-   */
-  private runOrigin?: Promise<MessageOrigin | undefined>;
+  private readonly submissionRequestIds = new Map<number, string>();
+  /** Input submissions seen queued or placed, whose settlement is not yet known. */
+  private readonly openSubmissions = new Set<number>();
+  /** Answer entry → the first input (lowest submission id) it settled. */
+  /** Completions emitted so far: a recovery pass compares it to know whether one came first. */
+  private completions = 0;
+  private readonly answers = new Map<number, { id: number; requestId: string | undefined }>();
 
   constructor(
     private readonly harness: Harness,
@@ -245,119 +394,438 @@ export class BotWatcher {
     private readonly updateLastMessage: UpdateLastMessageFn,
     private readonly ctx: Context,
     /**
-     * Called once per reply (on run_start) before the thinking event.
-     * Used to reset the web-tools per-reply request budget.
+     * Called once per run, synchronously from the view observer when a new run is
+     * first seen.  Resets the web-tools per-reply request budget: it must stay a
+     * no-I/O, nonthrowing, in-memory hand-off.
      */
     private readonly onRunStart?: () => void,
     /** Followers of durable state that the protocol does not carry. */
     private readonly hooks?: BotEventHooks,
-  ) {}
+    /** The daemon's commit router; the watcher makes a private one without it. */
+    router?: CommitRouter,
+    private readonly limits: WatcherLimits = {},
+  ) {
+    this.router = router;
+    let settle!: (end: WatchEnd) => void;
+    const promise = new Promise<WatchEnd>((resolve) => {
+      settle = resolve;
+    });
+    this.closedSettled = { settle, promise };
+  }
 
   async start(): Promise<void> {
-    this.stream = await watchEvents(this.harness, this.convId, this.ctx);
-    const botId = String(this.convId);
+    // The commit sink and the view buffer exist before the attach is awaited:
+    // frames that arrive meanwhile are queued and applied on top of the baseline.
+    if (!this.router) {
+      this.router = this.ownRouter = new CommitRouter(this.harness);
+    }
+    this.router.install();
+    this.sink = (commit) => {
+      // The only production source of ownership evidence, recorded in publication
+      // order before queueing: an overflow discards the queued commits, and recovery
+      // cannot re-derive a settlement it never saw.  In-memory only; no logging here.
+      this.recordEvidence(commit);
+      this.enqueue({ kind: "commit", commit });
+    };
+    this.router.register(this.convId, this.sink);
 
-    this.stream.start(async (events: readonly AgentEvent[], _ctx: Context) => {
-      for (const ev of events) {
-        if (this.stopped) break;
-        await this.handleEvent(ev, botId);
-      }
-    });
-    // The attach snapshot is state, not an event: durable state that changed
-    // before this watcher existed (a run that finished while the daemon was
-    // down) is reported the same way an overflow is.
+    let observation: Observation<ConversationView>;
+    try {
+      // The attach is storage work too: `stop()` joins it.
+      const attaching = this.harness.observeConversation(
+        this.convId,
+        {
+          advance: (call) => this.onViewCall(call),
+          end: (end) => this.onViewEnd(end),
+        },
+        this.ctx,
+        { min: 16, max: 32 },
+      );
+      this.pending.add(attaching);
+      const done = (): void => void this.pending.delete(attaching);
+      attaching.then(done, done);
+      observation = await attaching;
+    } catch (error) {
+      this.unregister();
+      throw error;
+    }
+    if (this.stopped) {
+      observation.detach();
+      return;
+    }
+    this.observation = observation;
+    await this.seed(observation.value);
+    if (this.stopped) {
+      observation.detach();
+      return;
+    }
+    // Frames that arrived while attaching were not run-checked: do it now, in order.
+    this.seeded = true;
+    for (const item of this.queue) if (item.kind === "view") this.syncFrame(item.value);
+    this.kick();
+    // The attach baseline is state, not an event: durable state that changed before
+    // this watcher existed is reported the way a lost frame is.
     this.reportResync();
   }
 
   async stop(): Promise<void> {
+    const first = !this.stopped;
     this.stopped = true;
-    if (this.stream) await this.stream.stop();
+    this.queue.length = 0;
+    this.observation?.detach();
+    this.observation = undefined;
+    this.unregister();
+    // Join, never abandon: the item being processed and every storage read the
+    // watcher started finish before the Harness may close.  Nothing new starts, as
+    // each read checks `stopped` first.
+    while (this.draining || this.pending.size > 0) {
+      await Promise.allSettled([this.draining, ...this.pending]);
+    }
+    // Detaching never calls `end`, so the stop settles `closed` itself.
+    if (first) this.closedSettled.settle({ kind: "stopped" });
   }
 
-  get closed(): Promise<WatchEnd> | undefined {
-    return this.stream?.closed;
+  /** Settles with how the watch ended: `stopped`, or the observer's own end. */
+  get closed(): Promise<WatchEnd> {
+    return this.closedSettled.promise;
+  }
+
+  private unregister(): void {
+    if (this.router && this.sink) this.router.unregister(this.convId, this.sink);
+    this.ownRouter?.detach();
+    this.ownRouter = undefined;
   }
 
   private emit(event: ProtocolEvent): void {
+    if (this.stopped) return;
     this.emitFn(event);
   }
 
-  /**
-   * Whether every input of the failed run came from the daemon itself, so no
-   * person typed the turn that failed and there is nothing for the app to
-   * retry.  `undefined` when the answer is unknown — no run, an input whose
-   * request id was never seen (a snapshot after an overflow), or an input with
-   * no request id at all — and the app keeps its old behaviour.
-   */
-  private failureWasBackground(): boolean | undefined {
-    const inputs = this.runInputs;
-    if (inputs === undefined || inputs.size === 0) return undefined;
-    let background = true;
-    for (const submissionId of inputs) {
-      const requestId = this.submissionRequestIds.get(submissionId);
-      if (requestId === undefined) return undefined;
-      if (!isBackgroundRequestId(requestId)) background = false;
-    }
-    return background;
-  }
+  // ── Observers: record only ─────────────────────────────────────────────────
 
-  /** Keep the request-id map to the current run's inputs; nothing else is read again. */
-  private pruneSubmissionRequestIds(): void {
-    for (const submissionId of this.submissionRequestIds.keys()) {
-      if (!this.runInputs?.has(submissionId)) this.submissionRequestIds.delete(submissionId);
-    }
-  }
-
-  /**
-   * Start following a run: its inputs, and who started it.
-   *
-   * The origin is resolved from durable state, never from text: each input's
-   * request id names its trigger, read from the submission records already seen or —
-   * after an attach or an overflow, which replay no records — from storage.  It is
-   * a promise so an event never blocks on the read, and it carries `undefined`
-   * rather than a guess when the read fails.
-   */
-  private followRun(inputs: readonly SubmissionId[]): void {
-    this.runInputs = new Set(inputs.map(String));
-    this.pruneSubmissionRequestIds();
-    this.runOrigin = this.originOfRun(inputs).catch(() => undefined);
-  }
-
-  /**
-   * Who started the run made of these inputs, or undefined when it cannot be told.
-   *
-   * The run's trigger is its first input; a follow-up pi-durable folds in at a
-   * tool boundary comes later and never changes who started the turn.  An input
-   * whose request id was never seen is read from storage, which is what restores
-   * the origin after a watcher attaches or overflows mid-run.
-   */
-  private async originOfRun(inputs: readonly SubmissionId[]): Promise<MessageOrigin | undefined> {
-    for (const id of inputs) {
-      let requestId = this.submissionRequestIds.get(String(id));
-      if (requestId === undefined) {
-        const submission = await this.harness.submission(id, this.ctx);
-        const record = submission === undefined ? undefined : await submission.status(this.ctx);
-        requestId = record?.requestId;
-      }
-      if (requestId === undefined) continue;
-      return runOriginOfRequestId(requestId);
-    }
-    return undefined;
-  }
-
-  /** The current run's origin, once resolved; undefined when there is no run or no answer. */
-  private async currentOrigin(): Promise<MessageOrigin | undefined> {
-    const pending = this.runOrigin;
-    if (pending === undefined) return undefined;
+  protected onViewCall(call: WatchCall<ConversationView>): void {
     try {
-      return await pending;
+      if (this.stopped) return;
+      if (call.kind !== "value") {
+        // The next value arrives in full: what was missed is re-read from it.
+        this.enqueue({ kind: "lost", value: this.latestView });
+        return;
+      }
+      this.latestView = call.value;
+      if (this.seeded) this.syncFrame(call.value);
+      this.enqueue({ kind: "view", value: call.value, inserted: insertedEntries(call.ops) });
+    } catch (error) {
+      this.logFailure("recording a view frame", error);
+    }
+  }
+
+  private onViewEnd(end: WatchEnd): void {
+    // The Session closed or failed: nothing more will come.
+    if (this.stopped) return;
+    this.stopped = true;
+    this.queue.length = 0;
+    this.unregister();
+    this.closedSettled.settle(end);
+  }
+
+  /** Detect a new run in a frame and reset the per-reply budget, once per run. */
+  private syncFrame(value: ConversationView): void {
+    const run = liveOf(value).run;
+    if (run === undefined) {
+      this.syncKey = undefined;
+      return;
+    }
+    if (!startsNewRun(this.syncKey, run)) return;
+    this.syncKey = run.inputs[0];
+    try {
+      this.onRunStart?.();
+    } catch (error) {
+      this.logFailure("resetting the request budget", error);
+    }
+  }
+
+  private enqueue(item: QueueItem): void {
+    if (this.stopped) return;
+    if (item.kind === "view") {
+      const last = this.queue[this.queue.length - 1];
+      if (last?.kind === "view" && frameSignature(last.value) === frameSignature(item.value)) {
+        // The newer frame replaces the older one's partial, never its appended entries.
+        this.queue[this.queue.length - 1] = {
+          ...item,
+          inserted: [...last.inserted, ...item.inserted],
+        };
+        this.kick();
+        return;
+      }
+    }
+    if (this.queue.length >= (this.limits.maxQueue ?? MAX_QUEUE)) {
+      // Drop what is queued; durable state is the truth the recovery re-reads.
+      this.queue.splice(0, this.queue.length, { kind: "lost", value: this.latestView });
+      this.kick();
+      return;
+    }
+    this.queue.push(item);
+    this.kick();
+  }
+
+  /** Drain outside the observer's call: nothing async runs inside `advance`. */
+  private kick(): void {
+    if (this.draining || !this.seeded || this.stopped || this.queue.length === 0) return;
+    this.draining = (async () => {
+      await Promise.resolve();
+      try {
+        while (this.queue.length > 0 && !this.stopped) {
+          const item = this.queue.shift()!;
+          try {
+            await this.process(item);
+          } catch (error) {
+            this.logFailure("handling a frame", error);
+          }
+        }
+      } finally {
+        this.draining = undefined;
+        // An item queued as the loop ended.
+        if (this.queue.length > 0) this.kick();
+      }
+    })();
+  }
+
+  private async process(item: QueueItem): Promise<void> {
+    switch (item.kind) {
+      case "view":
+        return this.applyView(item.value, item.inserted);
+      case "commit":
+        return this.applyCommit(item.commit);
+      case "lost":
+        return this.recover(item.value);
+    }
+  }
+
+  private logFailure(what: string, error: unknown): void {
+    process.stderr.write(
+      `[hydra-daemon] watcher: ${what} failed (bot ${String(this.convId)}): ${describeError(error)}\n`,
+    );
+  }
+
+  // ── Seeding and recovery ───────────────────────────────────────────────────
+
+  /**
+   * Take the state at attach as the baseline: no historical `message.completed`,
+   * no `bot.error`, no run start.  Reads the origin of a run in progress.
+   */
+  protected async seed(value: ConversationView): Promise<void> {
+    const live = liveOf(value);
+    this.viewCursor = this.baseline = newestEntryId(value);
+    for (const entry of value.entries) this.captureToolArgs(entry);
+    this.syncKey = live.run?.inputs[0];
+    this.run = live.run ? this.newRun(live.run.inputs) : undefined;
+    this.seenFailure = failureKey(live.runFailure);
+    this.lastActivity = activityKey(this.desiredActivity(live));
+  }
+
+  /**
+   * Frames were lost.  The prior run and stream stay until the durable entries are
+   * correlated: the reply already streaming completes under its own streaming id,
+   * every other reply after the cursor is announced from durable evidence, and only
+   * then is the run re-derived from the newest view and its current partial applied
+   * without resending text.
+   */
+  protected async recover(value: ConversationView | undefined): Promise<void> {
+    if (value !== undefined) {
+      for (const entry of value.entries) this.captureToolArgs(entry);
+    }
+    await this.announceMissedEntries(value);
+    if (this.stopped) return;
+    if (value !== undefined) {
+      const live = liveOf(value);
+      // A failure nobody saw is skipped, as the old snapshot did.
+      this.seenFailure = failureKey(live.runFailure);
+      const run = live.run;
+      if (run === undefined) {
+        if (this.inflight !== undefined && !this.inflight.heldBack) this.closeBubble();
+        this.run = undefined;
+        this.inflight = undefined;
+      } else if (this.run?.key === undefined || !run.inputs.includes(this.run.key)) {
+        if (this.inflight !== undefined && !this.inflight.heldBack) this.closeBubble();
+        this.run = this.newRun(run.inputs);
+        this.inflight = undefined;
+      }
+      await this.streamPartial(partialText(live.generation?.message));
+      if (this.stopped) return;
+      this.setActivity(this.desiredActivity(live));
+    }
+    this.reportResync();
+  }
+
+  /** Record a commit's submission evidence; called by the sink only, in publication order. */
+  protected recordEvidence(commit: ConversationCommit): void {
+    for (const record of commit.submissions) this.noteEvidence(record);
+  }
+
+  /** Learn what a submission record says about who answered what: answer → first input and its request id. */
+  private noteEvidence(record: SubmissionRecord): void {
+    if (record.type !== "input") return;
+    const id = Number(record.id);
+    if (record.requestId !== undefined) this.rememberRequestId(id, record.requestId);
+    if (record.status === "queued" || record.status === "placed") {
+      this.openSubmissions.add(id);
+      if (this.openSubmissions.size > MAX_REMEMBERED) {
+        this.openSubmissions.delete(this.openSubmissions.values().next().value as number);
+      }
+      return;
+    }
+    this.openSubmissions.delete(id);
+    if (record.status === "done") {
+      const known = this.answers.get(Number(record.answer));
+      // The first input of a run is the lowest submission id that settled with its
+      // answer, whether or not it has a request id: a record without one owns the
+      // answer with an undefined origin, and a later folded input never supplies it.
+      if (known === undefined || id < known.id) {
+        this.answers.set(Number(record.answer), { id, requestId: record.requestId });
+      }
+      if (this.answers.size > MAX_REMEMBERED) {
+        this.answers.delete(this.answers.keys().next().value as number);
+      }
+    }
+  }
+
+  /**
+   * After dropped frames, re-read the submissions this watcher saw unsettled: their
+   * settlement frames may be the ones dropped.  Nothing else is guessed; an entry no
+   * record claims has no origin.
+   */
+  private async learnSubmissions(): Promise<void> {
+    for (const id of this.openSubmissions) {
+      if (this.stopped) return;
+      try {
+        const submission = await this.harness.submission(id as SubmissionId, this.ctx);
+        if (this.stopped) return;
+        if (submission === undefined) {
+          this.openSubmissions.delete(id);
+          continue;
+        }
+        const record = await submission.status(this.ctx);
+        if (record.conversationId === this.convId) this.noteEvidence(record);
+      } catch {
+        return;
+      }
+    }
+  }
+
+  /**
+   * Page durable entries after the cursor, in order, and announce the assistant ones.
+   * The stream still open finishes with the entry a settled submission record says
+   * answered the run that streamed it; with no such entry its bubble is closed once
+   * and the entries are announced as new, so nothing is duplicated or taken over.
+   */
+  private async announceMissedEntries(value: ConversationView | undefined): Promise<void> {
+    if (this.stopped) return;
+    const conversation = await this.harness.conversation(this.convId, this.ctx);
+    if (conversation === undefined || this.stopped) return;
+    const high = value === undefined ? undefined : newestEntryId(value);
+    await this.learnSubmissions();
+    const completionsBefore = this.completions;
+    let cursor: Cursor | undefined;
+    do {
+      if (this.stopped) return;
+      const page: Page<EntryRecord, Cursor> = await conversation.entries(
+        {
+          order: "ascending",
+          minEntryId: (this.viewCursor + 1) as EntryId,
+          ...(high === undefined ? {} : { maxEntryId: high as EntryId }),
+        },
+        this.limits.pageSize ?? 100,
+        cursor,
+        this.ctx,
+      );
+      for (const entry of page.items) {
+        if (this.stopped) return;
+        const id = Number(entry.id);
+        if (entry.kind === "pi.assistant") {
+          const owner = this.answers.get(id);
+          let useInflight =
+            this.inflight !== undefined && owner !== undefined && owner.id === this.run?.key;
+          // The app replaces a streaming bubble in place, so it may take over only the
+          // first completion of the pass: after an earlier one it would show out of
+          // durable order.  Close it once and announce this entry fresh.
+          if (useInflight && this.completions > completionsBefore) {
+            if (this.inflight !== undefined && !this.inflight.heldBack) this.closeBubble();
+            this.inflight = undefined;
+            useInflight = false;
+          }
+          const origin = owner === undefined ? undefined : runOriginOfRequestId(owner.requestId);
+          await this.completeEntry(entry, true, { origin, useInflight });
+        }
+        // Progress moves only past an entry once it is processed.
+        this.viewCursor = Math.max(this.viewCursor, id);
+      }
+      cursor = page.next;
+    } while (cursor !== undefined);
+    // Not finished by a definite entry: the bubble would never complete.
+    if (this.inflight !== undefined && !this.inflight.heldBack) this.closeBubble();
+    this.inflight = undefined;
+  }
+
+  // ── Origin ─────────────────────────────────────────────────────────────────
+
+  private rememberRequestId(id: number, requestId: string): void {
+    this.submissionRequestIds.delete(id);
+    this.submissionRequestIds.set(id, requestId);
+    if (this.submissionRequestIds.size > MAX_REMEMBERED) {
+      const oldest = this.submissionRequestIds.keys().next().value;
+      if (oldest !== undefined) this.submissionRequestIds.delete(oldest);
+    }
+  }
+
+  /** The request id a submission was admitted under: seen on a record, else read from storage. */
+  private async requestIdOf(id: number): Promise<string | undefined> {
+    const seen = this.submissionRequestIds.get(id);
+    if (seen !== undefined) return seen;
+    // No storage access once stopped, and none between the two reads.
+    if (this.stopped) return undefined;
+    const read = (async () => {
+      try {
+        const submission = await this.harness.submission(id as SubmissionId, this.ctx);
+        if (this.stopped || submission === undefined) return undefined;
+        const record = await submission.status(this.ctx);
+        if (record?.requestId !== undefined) this.rememberRequestId(id, record.requestId);
+        return record?.requestId;
+      } catch {
+        return undefined;
+      }
+    })();
+    this.pending.add(read);
+    const done = (): void => void this.pending.delete(read);
+    read.then(done, done);
+    return read;
+  }
+
+  private newRun(inputs: readonly number[]): RunState {
+    const first = inputs[0];
+    return {
+      key: first,
+      // The first input's request id names the trigger; a failed read is `undefined`, never a guess.
+      origin:
+        first === undefined
+          ? Promise.resolve(undefined)
+          : this.requestIdOf(first).then((requestId) =>
+              requestId === undefined ? undefined : runOriginOfRequestId(requestId),
+            ),
+    };
+  }
+
+  private async currentOrigin(): Promise<MessageOrigin | undefined> {
+    try {
+      return await this.run?.origin;
     } catch {
       return undefined;
     }
   }
 
-  /** Hand one submission record on, contained: a hook's throw would end the watch. */
+  // ── Hooks, contained ───────────────────────────────────────────────────────
+
   private reportSubmission(record: SubmissionRecord): void {
+    if (this.stopped) return;
     try {
       this.hooks?.submission?.(record);
     } catch (error) {
@@ -368,8 +836,8 @@ export class BotWatcher {
     }
   }
 
-  /** Hand one committed non-assistant entry on, contained as above. */
   private reportEntry(entry: EntryRecord): void {
+    if (this.stopped) return;
     try {
       this.hooks?.entry?.(entry);
     } catch (error) {
@@ -380,8 +848,8 @@ export class BotWatcher {
     }
   }
 
-  /** Ask the hooks to re-read durable state, contained as above. */
   private reportResync(): void {
+    if (this.stopped) return;
     try {
       this.hooks?.resync?.();
     } catch (error) {
@@ -391,307 +859,393 @@ export class BotWatcher {
     }
   }
 
-  protected async handleEvent(ev: AgentEvent, botId: string): Promise<void> {
-    switch (ev.type) {
-      case "snapshot": {
-        // An overflow replaced the batches we never delivered with this state.
-        // A run carried over from before that overflow has no submission records
-        // here either, so its inputs are read back from durable state — the origin
-        // the app needs for it is restored the same way.
-        if (ev.run) this.followRun(ev.run.inputs);
-        else {
-          this.runInputs = undefined;
-          this.runOrigin = undefined;
-          this.pruneSubmissionRequestIds();
-        }
-        this.reportResync();
-        break;
+  // ── Stored commits: submissions, inputs, task diagnostics ─────────────────
+
+  protected async applyCommit(commit: ConversationCommit): Promise<void> {
+    for (const record of commit.submissions) {
+      // Evidence was recorded on arrival (see the sink); queued records may be older
+      // than what it has seen settle, so they are not replayed into it.
+      if (record.requestId !== undefined)
+        this.rememberRequestId(Number(record.id), record.requestId);
+      this.reportSubmission(record);
+    }
+    for (const entry of commit.entries) {
+      if (this.stopped) return;
+      const id = Number(entry.id);
+      if (id <= this.baseline) continue;
+      // Assistant entries are the view's to announce; the router only feeds hooks, and
+      // its progress is the attach baseline alone, separate from the view's.
+      if (entry.kind !== "pi.assistant") this.reportEntry(entry);
+    }
+    for (const task of commit.tasks) {
+      // A faulted generation reports itself through `runFailure`; any other task
+      // (a tool, a compaction, a routine or CI runner) is a diagnostic only.
+      if (task.state.status !== "terminal" || task.kind === "pi.generation") continue;
+      const status = task.state.outcome.status;
+      if (status === "completed" || status === "aborted") continue;
+      process.stderr.write(
+        `[hydra-daemon] task ${status} (bot ${String(this.convId)}, kind=${task.kind})\n`,
+      );
+    }
+  }
+
+  // ── The conversation view: the protocol events ────────────────────────────
+
+  /**
+   * One view frame, in the order the app needs: the predecessor's entries, its
+   * failure, the switch to a successor run, streamed text, then tool activity,
+   * with idle last.
+   */
+  protected async applyView(
+    value: ConversationView,
+    inserted: readonly EntryRecord[] = value.entries.filter(
+      (entry) => Number(entry.id) > this.viewCursor,
+    ),
+  ): Promise<void> {
+    const live = liveOf(value);
+
+    // 1. Entries the commit appended, in id order, against the run that wrote them.
+    //    They come from the insertion op, not the trimmed window.  Progress moves
+    //    only past an entry once it is fully processed.
+    const fresh = [...inserted].sort((a, b) => Number(a.id) - Number(b.id));
+    for (const entry of fresh) {
+      const id = Number(entry.id);
+      // A replayed entry (at or before the cursor) was already processed.
+      if (id > this.baseline && id > this.viewCursor && entry.kind === "pi.assistant") {
+        await this.completeEntry(entry, false);
+        if (this.stopped) return;
       }
+      this.viewCursor = Math.max(this.viewCursor, id);
+    }
 
-      case "submission": {
-        // The authoritative record of one admitted input: queued, placed, or
-        // settled with its answer (done) or its unanswered reason.
-        const submissionId = String(ev.record.id);
-        const requestId = ev.record.requestId;
-        if (requestId !== undefined) this.submissionRequestIds.set(submissionId, requestId);
-        // A "placed" input is owned by the active run, either as one of its own
-        // inputs or one pi-durable folded in at a tool boundary, so the failure
-        // of that run covers it.
-        if (ev.record.type === "input" && ev.record.status === "placed" && this.runInputs) {
-          this.runInputs.add(submissionId);
-        }
-        this.reportSubmission(ev.record);
-        break;
-      }
+    // 2. A run that ended without an answer, with its own inputs.
+    const failure = live.runFailure;
+    if (failure !== undefined && failureKey(failure) !== this.seenFailure) {
+      this.seenFailure = failureKey(failure);
+      await this.reportFailure(failure, value);
+      if (this.stopped) return;
+    }
 
-      case "run_start": {
-        // Reset the web-tools per-reply request budget before the run starts.
-        this.onRunStart?.();
-        this.followRun(ev.inputs);
-        this.emit({
-          type: "event",
-          event: "bot.activity",
-          botId,
-          activity: "thinking",
-        } satisfies BotActivityEvent);
-        break;
-      }
+    // 3. The successor run, or the end of the run.
+    const run = live.run;
+    if (run === undefined) {
+      this.run = undefined;
+      this.inflight = undefined;
+    } else if (run.inputs.length === 0) {
+      // An answered run draining its afterRun tasks: the same run.
+      this.run ??= { key: undefined, origin: Promise.resolve(undefined) };
+    } else if (startsNewRun(this.run?.key, run)) {
+      // A silent handoff (no idle between the runs) must not leave the predecessor's
+      // streaming bubble for the successor's error handler to take as its own.
+      if (this.inflight !== undefined && !this.inflight.heldBack) this.closeBubble();
+      this.run = this.newRun(run.inputs);
+      this.inflight = undefined;
+    }
 
-      case "turn_start": {
-        this.emit({
-          type: "event",
-          event: "bot.activity",
-          botId,
-          activity: "thinking",
-        } satisfies BotActivityEvent);
-        break;
-      }
+    // 4. Streamed text of the current response.
+    await this.streamPartial(partialText(live.generation?.message));
+    if (this.stopped) return;
 
-      case "run_end": {
-        this.runInputs = undefined;
-        this.runOrigin = undefined;
-        this.pruneSubmissionRequestIds();
-        this.emit({
-          type: "event",
-          event: "bot.activity",
-          botId,
-          activity: "idle",
-        } satisfies BotActivityEvent);
-        break;
-      }
+    // 5. Tool activity, then thinking or idle.
+    this.setActivity(this.desiredActivity(live));
+  }
 
-      case "message_start": {
-        // Only track assistant messages; system/user messages don't produce deltas.
-        if (ev.message.role !== "assistant") break;
-        const messageId = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-        // Start held-back: suppress message.started and deltas until we know
-        // the reply diverges from NO_REPLY (or the message completes).
-        this.inFlight = { messageId, text: "", heldBack: true };
-        break;
-      }
+  private desiredActivity(live: LiveView): {
+    activity: "idle" | "thinking" | "tool";
+    tool?: string;
+    label?: string;
+  } {
+    if (live.run === undefined) return { activity: "idle" };
+    const active = (live.tools ?? []).find(
+      (slot) =>
+        slot.status === "running" || slot.status === "sleeping" || slot.status === "waiting",
+    );
+    if (active === undefined) return { activity: "thinking" };
+    return {
+      activity: "tool",
+      tool: active.name,
+      label: computeToolLabel(active.name, this.toolArgs.get(active.callId) ?? {}),
+    };
+  }
 
-      case "message_update": {
-        if (!this.inFlight) break;
-        for (const change of ev.changes) {
-          if (change.type === "text_delta") {
-            this.inFlight.text += change.delta;
-            if (this.inFlight.heldBack) {
-              // Check if accumulated text (trimmed) is still a prefix of NO_REPLY.
-              const trimmed = this.inFlight.text.trim();
-              if (NO_REPLY.startsWith(trimmed)) {
-                // Still possibly NO_REPLY – keep holding back.
-              } else {
-                // Diverged: release the hold-back, emit started + one catch-up delta.
-                this.inFlight.heldBack = false;
-                const origin = await this.currentOrigin();
-                this.inFlight.origin = origin;
-                this.emit({
-                  type: "event",
-                  event: "message.started",
-                  botId,
-                  messageId: this.inFlight.messageId,
-                  ...(origin === undefined ? {} : { origin }),
-                } satisfies MessageStartedEvent);
-                this.emit({
-                  type: "event",
-                  event: "message.delta",
-                  botId,
-                  messageId: this.inFlight.messageId,
-                  text: this.inFlight.text,
-                  ...(origin === undefined ? {} : { origin }),
-                } satisfies MessageDeltaEvent);
-              }
-            } else {
-              // Already released: stream deltas as normal.
-              this.emit({
-                type: "event",
-                event: "message.delta",
-                botId,
-                messageId: this.inFlight.messageId,
-                text: change.delta,
-                ...(this.inFlight.origin === undefined ? {} : { origin: this.inFlight.origin }),
-              } satisfies MessageDeltaEvent);
-            }
-          }
-        }
-        break;
-      }
+  /**
+   * Close a bubble that will never complete.  The app removes a streaming bubble
+   * when the bot goes idle, so this is an idle (forced, once) and the run's next
+   * activity announces itself again.
+   */
+  private closeBubble(): void {
+    this.setActivity({ activity: "idle" }, true);
+  }
 
-      case "message_end": {
-        const inFlight = this.inFlight;
-        // Anything but an assistant message is an input (a person's message, a
-        // routine's trigger, another bot's delivery) or a tool result: this
-        // watcher renders none of them, so a follower that does is told here.
-        if (!inFlight || ev.entry?.kind !== "pi.assistant") {
-          if (ev.entry !== undefined) this.reportEntry(ev.entry);
-          break;
-        }
-        this.inFlight = undefined;
+  /** Emit `bot.activity` when (activity, tool, label) changes. */
+  private setActivity(
+    next: { activity: "idle" | "thinking" | "tool"; tool?: string; label?: string },
+    force = false,
+  ): void {
+    const key = activityKey(next);
+    if (key === this.lastActivity && !force) return;
+    this.lastActivity = key;
+    this.emit({
+      type: "event",
+      event: "bot.activity",
+      botId: String(this.convId),
+      activity: next.activity,
+      ...(next.tool === undefined ? {} : { tool: next.tool }),
+      ...(next.label === undefined ? {} : { label: next.label }),
+    } satisfies BotActivityEvent);
+  }
 
-        // Who started this run: resolved once, from the run's input, and carried
-        // by every message of the run — narration included — so a client can keep
-        // a bot-to-bot answer from notifying anyone.
-        const origin = inFlight.origin ?? (await this.currentOrigin());
-
-        // Durable entry id – matches what bots.history returns.
-        const entryId = String(ev.entry.id);
-
-        // The committed AssistantMessage carries the authoritative full text and
-        // a timestamp set by pi-ai at generation time.
-        const assistantMsg = ev.entry.model?.[0] as AssistantMessage | undefined;
-        const fullText = extractAssistantText(assistantMsg);
-        const createdAt =
-          assistantMsg?.timestamp != null
-            ? new Date(assistantMsg.timestamp).toISOString()
-            : new Date().toISOString();
-
-        // NO_REPLY sentinel: if the final committed text (trimmed) is exactly
-        // NO_REPLY, suppress all message.* events and preview update.
-        // bot.activity still goes back to idle via the run_end event.
-        // Text-less turns (tool-call only) are suppressed the same way; the
-        // hold-back guarantees nothing was released while streaming.
-        if (fullText.trim() === NO_REPLY || fullText.trim() === "") {
-          break;
-        }
-
-        if (inFlight.heldBack) {
-          // Reply never diverged during streaming (e.g. a short reply like "NO").
-          // Release now: emit started, one delta with the full committed text, then
-          // completed below.  Skip the empty-delta case (tool-call-only messages).
-          this.emit({
-            type: "event",
-            event: "message.started",
-            botId,
-            messageId: inFlight.messageId,
-            ...(origin === undefined ? {} : { origin }),
-          } satisfies MessageStartedEvent);
-          if (fullText) {
-            this.emit({
-              type: "event",
-              event: "message.delta",
-              botId,
-              messageId: inFlight.messageId,
-              text: fullText,
-              ...(origin === undefined ? {} : { origin }),
-            } satisfies MessageDeltaEvent);
-          }
-        } else {
-          // Already released during streaming: emit any tail text not yet streamed.
-          if (fullText.length > inFlight.text.length) {
-            const remaining = fullText.slice(inFlight.text.length);
-            this.emit({
-              type: "event",
-              event: "message.delta",
-              botId,
-              messageId: inFlight.messageId,
-              text: remaining,
-              ...(origin === undefined ? {} : { origin }),
-            } satisfies MessageDeltaEvent);
-          }
-        }
-
-        const preview = fullText.slice(0, 120);
-
-        // Persist lastMessagePreview / lastMessageAt (fire-and-forget).
-        this.updateLastMessage(this.convId, preview, createdAt).catch(() => {});
-
-        // message.completed:
-        //   messageId = streaming id (correlates with message.started / message.delta)
-        //   message.id = durable entry id (same value bots.history returns)
-        this.emit({
-          type: "event",
-          event: "message.completed",
-          botId,
-          messageId: inFlight.messageId,
-          message: {
-            id: entryId,
-            role: "assistant" as const,
-            text: fullText,
-            createdAt,
-          },
-          ...(origin === undefined ? {} : { origin }),
-        } satisfies MessageCompletedEvent);
-
-        const meta = this.getBot(this.convId);
-        if (meta) {
-          const updated: StoredBotMeta = {
-            ...meta,
-            lastMessagePreview: preview,
-            lastMessageAt: createdAt,
-          };
-          this.emit({
-            type: "event",
-            event: "bot.updated",
-            bot: metaToBotInfo(botId, updated),
-          } satisfies BotUpdatedEvent);
-        }
-        break;
-      }
-
-      case "tool_execution_start": {
-        const toolLabel = computeToolLabel(ev.toolName, ev.args);
-        this.emit({
-          type: "event",
-          event: "bot.activity",
-          botId,
-          activity: "tool",
-          tool: ev.toolName,
-          label: toolLabel,
-        } satisfies BotActivityEvent);
-        break;
-      }
-
-      case "tool_execution_end": {
-        // Return to thinking state; generation is still running.
-        this.emit({
-          type: "event",
-          event: "bot.activity",
-          botId,
-          activity: "thinking",
-        } satisfies BotActivityEvent);
-        break;
-      }
-
-      case "task_failed": {
-        // Classify the failure: an auth error gets code "auth_required"; everything
-        // else gets "generation_failed".  Never emit the raw upstream message
-        // (it may contain HTTP response bodies, URLs, or refresh tokens).
-        // Classification is based on pi-ai ModelsError message patterns ("auth",
-        // "oauth", "credential") and HTTP 401/403 indicators in the message text.
-        // The event type doesn't expose `detail` but the runtime may include it
-        // when TaskOutcomeError serialises structured data; pass it when present.
-        const detail = "detail" in ev ? ev.detail : undefined;
-        const isAuthError = isTaskFailedAuthError(ev.message, detail);
-        const code = isAuthError ? "auth_required" : "generation_failed";
-        const message = isAuthError
-          ? "Anthropic API key is missing or invalid."
-          : "Generation failed.";
-        // Log the raw upstream message to stderr only (not to stdout/events).
-        process.stderr.write(
-          `[hydra-daemon] task_failed (bot ${botId}, code=${code}): ${ev.kind}\n`,
-        );
-        // Mark a failure no person could retry: a routine run, a CI wake or the
-        // intro that failed has no human message to send again.
-        const background = this.failureWasBackground();
-        this.emit({
-          type: "event",
-          event: "bot.error",
-          botId,
-          code,
-          message,
-          ...(background === true ? { background: true } : {}),
-        } satisfies BotErrorEvent);
-        // Always transition to idle after a failure.
-        this.emit({
-          type: "event",
-          event: "bot.activity",
-          botId,
-          activity: "idle",
-        } satisfies BotActivityEvent);
-        break;
+  /** Remember the arguments of a tool call: a slot carries none for a model-issued call. */
+  private captureToolArgs(entry: EntryRecord): void {
+    if (entry.kind !== "pi.assistant") return;
+    const message = entry.model?.[0] as AssistantMessage | undefined;
+    for (const block of message?.content ?? []) {
+      if (block.type !== "toolCall") continue;
+      this.toolArgs.delete(block.id);
+      this.toolArgs.set(block.id, block.arguments as JsonObject);
+      if (this.toolArgs.size > MAX_REMEMBERED) {
+        const oldest = this.toolArgs.keys().next().value;
+        if (oldest !== undefined) this.toolArgs.delete(oldest);
       }
     }
   }
+
+  /**
+   * Stream the visible text of the in-flight response.  `NO_REPLY` is held back
+   * until the text diverges from it; a partial that no longer extends what was
+   * sent (a retry) sends nothing more, and the committed entry carries the full text.
+   */
+  private async streamPartial(text: string): Promise<void> {
+    if (text === "") return;
+    const botId = String(this.convId);
+    if (!this.inflight) {
+      this.inflight = {
+        messageId: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        text: "",
+        heldBack: true,
+      };
+    }
+    const inflight = this.inflight;
+    if (inflight.heldBack) {
+      if (NO_REPLY.startsWith(text.trim())) return;
+      inflight.heldBack = false;
+      const origin = await this.currentOrigin();
+      if (this.stopped || this.inflight !== inflight) return;
+      inflight.origin = origin;
+      inflight.text = text;
+      this.emit({
+        type: "event",
+        event: "message.started",
+        botId,
+        messageId: inflight.messageId,
+        ...(origin === undefined ? {} : { origin }),
+      } satisfies MessageStartedEvent);
+      this.emit({
+        type: "event",
+        event: "message.delta",
+        botId,
+        messageId: inflight.messageId,
+        text,
+        ...(origin === undefined ? {} : { origin }),
+      } satisfies MessageDeltaEvent);
+      return;
+    }
+    if (inflight.text.startsWith(text)) return;
+    if (!text.startsWith(inflight.text) || inflight.diverged) {
+      inflight.diverged = true;
+      return;
+    }
+    const suffix = text.slice(inflight.text.length);
+    inflight.text = text;
+    this.emit({
+      type: "event",
+      event: "message.delta",
+      botId,
+      messageId: inflight.messageId,
+      text: suffix,
+      ...(inflight.origin === undefined ? {} : { origin: inflight.origin }),
+    } satisfies MessageDeltaEvent);
+  }
+
+  /**
+   * Present one committed assistant entry: `message.completed` (under the
+   * history id), the preview and `bot.updated`.  Once per entry id.  An aborted
+   * or errored entry, an empty one and `NO_REPLY` present nothing.  A `recovered`
+   * entry was not watched streaming, and its run is not known, so it carries no origin.
+   */
+  private async completeEntry(
+    entry: EntryRecord,
+    recovered: boolean,
+    evidence?: { origin: MessageOrigin | undefined; useInflight: boolean },
+  ): Promise<void> {
+    this.captureToolArgs(entry);
+
+    const message = entry.model?.[0] as AssistantMessage | undefined;
+    // A retry persists its failed attempt: the visible bubble (and its id) lives on
+    // through that entry and is completed by the attempt that succeeds.
+    if (message?.stopReason === "aborted" || message?.stopReason === "error") return;
+    const useInflight = !recovered || evidence?.useInflight === true;
+    const inflight = useInflight ? this.inflight : undefined;
+    if (useInflight) this.inflight = undefined;
+    const fullText = extractAssistantText(message);
+    const trimmed = fullText.trim();
+    if (trimmed === "" && inflight !== undefined && !inflight.heldBack && isToolRound(message)) {
+      // A textless tool round: the run goes on, so the visible bubble stays open
+      // (no idle).  Its streamed text is no longer a prefix of anything to come, so
+      // no more deltas go out; the run's next valid text completes it under this id,
+      // and the run's end or successor closes it.
+      inflight.diverged = true;
+      this.inflight = inflight;
+      return;
+    }
+    if (trimmed === NO_REPLY || trimmed === "") {
+      // A reply that ended up nothing to show: its already-streamed bubble has no completion.
+      if (inflight !== undefined && !inflight.heldBack) this.closeBubble();
+      return;
+    }
+
+    const botId = String(this.convId);
+    const origin = recovered
+      ? (inflight?.origin ?? evidence?.origin)
+      : (inflight?.origin ?? (await this.currentOrigin()));
+    if (this.stopped) return;
+    const messageId =
+      inflight?.messageId ?? `msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const createdAt =
+      message?.timestamp != null
+        ? new Date(message.timestamp).toISOString()
+        : new Date().toISOString();
+
+    if (inflight === undefined || inflight.heldBack) {
+      // Nothing was streamed (a fast reply, or one held back): started, the whole
+      // text, then completed.
+      this.emit({
+        type: "event",
+        event: "message.started",
+        botId,
+        messageId,
+        ...(origin === undefined ? {} : { origin }),
+      } satisfies MessageStartedEvent);
+      this.emit({
+        type: "event",
+        event: "message.delta",
+        botId,
+        messageId,
+        text: fullText,
+        ...(origin === undefined ? {} : { origin }),
+      } satisfies MessageDeltaEvent);
+    } else if (
+      !inflight.diverged &&
+      fullText.length > inflight.text.length &&
+      fullText.startsWith(inflight.text)
+    ) {
+      this.emit({
+        type: "event",
+        event: "message.delta",
+        botId,
+        messageId,
+        text: fullText.slice(inflight.text.length),
+        ...(origin === undefined ? {} : { origin }),
+      } satisfies MessageDeltaEvent);
+    }
+
+    const preview = fullText.slice(0, 120);
+    // Persist lastMessagePreview / lastMessageAt (fire-and-forget).
+    if (!this.stopped) this.updateLastMessage(this.convId, preview, createdAt).catch(() => {});
+
+    // messageId = streaming id (correlates with started / delta);
+    // message.id = durable entry id (what bots.history returns).
+    this.completions += 1;
+    this.emit({
+      type: "event",
+      event: "message.completed",
+      botId,
+      messageId,
+      message: { id: String(entry.id), role: "assistant" as const, text: fullText, createdAt },
+      ...(origin === undefined ? {} : { origin }),
+    } satisfies MessageCompletedEvent);
+
+    const meta = this.getBot(this.convId);
+    if (meta) {
+      const updated: StoredBotMeta = {
+        ...meta,
+        lastMessagePreview: preview,
+        lastMessageAt: createdAt,
+      };
+      this.emit({
+        type: "event",
+        event: "bot.updated",
+        bot: metaToBotInfo(botId, updated),
+      } satisfies BotUpdatedEvent);
+    }
+  }
+
+  /**
+   * Whether the failed run was the daemon's alone, so a person has nothing to
+   * retry: every input of the run, and every input still waiting at the failure
+   * boundary, is a known background request.  `undefined` when unknown.
+   */
+  private async failureWasBackground(
+    failure: NonNullable<LiveView["runFailure"]>,
+    value: ConversationView,
+  ): Promise<boolean | undefined> {
+    if (failure.inputs.length === 0) return undefined;
+    const waiting = (inboxOf(value).items ?? [])
+      .filter((item) => item.mode !== "write")
+      .map((item) => item.id);
+    for (const id of [...failure.inputs, ...waiting]) {
+      const requestId = await this.requestIdOf(id);
+      if (requestId === undefined || !isBackgroundRequestId(requestId)) return undefined;
+    }
+    return true;
+  }
+
+  private async reportFailure(
+    failure: NonNullable<LiveView["runFailure"]>,
+    value: ConversationView,
+  ): Promise<void> {
+    // Aborted and reset runs, and a context with nothing to answer, are not errors.
+    if (
+      failure.reason === "aborted" ||
+      failure.reason === "reset" ||
+      failure.reason === "nothing_to_answer"
+    ) {
+      return;
+    }
+    // `detail` (secrets, URLs) is classified and never emitted.
+    const isAuthError =
+      (failure.reason === "model_error" || failure.reason === "faulted") &&
+      isTaskFailedAuthError(failure.detail ?? "");
+    const code = isAuthError ? "auth_required" : "generation_failed";
+    const message = isAuthError ? "Anthropic API key is missing or invalid." : "Generation failed.";
+    process.stderr.write(
+      `[hydra-daemon] run failed (bot ${String(this.convId)}, code=${code}): ${failure.reason}\n`,
+    );
+    const background = await this.failureWasBackground(failure, value);
+    if (this.stopped) return;
+    this.emit({
+      type: "event",
+      event: "bot.error",
+      botId: String(this.convId),
+      code,
+      message,
+      ...(background === true ? { background: true } : {}),
+    } satisfies BotErrorEvent);
+    // The app idles on an error: one idle, through the ordinary transition (so a
+    // frame that finds the bot idle emits nothing more), and the successor run's
+    // thinking is announced again because the key now reads idle.
+    this.closeBubble();
+    // The bubble is closed: a successor installed in this frame must not close it again.
+    this.inflight = undefined;
+  }
+}
+
+function failureKey(failure: LiveView["runFailure"]): string | undefined {
+  return failure === undefined ? undefined : `${failure.taskId}:${failure.reason}`;
+}
+
+function activityKey(next: { activity: string; tool?: string; label?: string }): string {
+  return `${next.activity}|${next.tool ?? ""}|${next.label ?? ""}`;
 }
 
 // ─── Text extraction helpers ──────────────────────────────────────────────────

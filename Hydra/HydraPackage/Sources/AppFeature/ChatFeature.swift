@@ -417,6 +417,10 @@ public struct ChatFeature {
                 if activity == .idle {
                     state.isStreaming = false
                     state.awaitingReplyClientMessageID = nil
+                    // The daemon sends idle after a run's `message.completed` or `bot.error`,
+                    // so a streaming bubble still here never completed (an aborted or retried
+                    // response, a held-back reply): it is not a message, so drop it.
+                    state.messages.removeAll(where: { if case .streaming = $0.kind { return true }; return false })
                 }
                 return .none
 

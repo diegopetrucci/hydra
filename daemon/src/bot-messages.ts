@@ -111,7 +111,8 @@
  */
 
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { Context, Draft } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
+import type { Draft } from "@earendil-works/chord/delta";
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import type {
   ConversationId,
@@ -177,6 +178,7 @@ import {
   clone,
   cleanMessage,
   wasPlaced,
+  inputRecord,
   answerText,
   deliveryOutcomeOf,
   withStopIntent,
@@ -204,6 +206,9 @@ import {
  * this service's own sweep.  Running any of them twice changes nothing, which is
  * what makes a crash at any boundary recoverable instead of guessable.
  */
+/** Thrown by the follower's Harness accessor once `stop()` ran: the work is dropped, not failed. */
+class ServiceStoppedError extends Error {}
+
 export class ExchangeService {
   readonly #now: () => number;
   readonly #maxUnanswered: number;
@@ -247,6 +252,17 @@ export class ExchangeService {
   stop(): void {
     this.#stopped = true;
     this.#cancelSweep();
+  }
+
+  /**
+   * The Harness, for the follower's reads and commits.  Every call site reaches it
+   * after an await, so a continuation that resumes once `stop()` ran starts no
+   * further storage call.  (A storage call already in flight that never settles
+   * can still hold `Harness.close()`; the process backstop covers that.)
+   */
+  #live(): Harness {
+    if (this.#stopped || this.#harness === undefined) throw new ServiceStoppedError();
+    return this.#harness;
   }
 
   /** Unanswered exchanges one bot may have; the tool states it. */
@@ -346,7 +362,8 @@ export class ExchangeService {
     if (this.#harness === undefined) return;
     this.#started = true;
     await this.reconcile();
-    await this.#admitReservations();
+    if (this.#stopped) return;
+    await this.#admitReservations().catch(ignoreStopped);
     await this.reconcile();
   }
 
@@ -364,7 +381,7 @@ export class ExchangeService {
     if (!this.#started || this.#stopped || this.#harness === undefined) return;
     await this.#enqueue(async () => {
       try {
-        const doc = await this.#harness!.snapshot(ExchangesDoc, BACKGROUND_CONTEXT);
+        const doc = await this.#live().snapshot(ExchangesDoc, BACKGROUND_CONTEXT);
         const ids = Object.keys(doc?.exchanges ?? {}).sort((a, b) => Number(a) - Number(b));
         for (const id of ids) {
           // One exchange failing must not strand the others.
@@ -373,6 +390,7 @@ export class ExchangeService {
             await this.#expireDelivery(id);
             await this.#reconcileReport(id);
           } catch (error) {
+            if (error instanceof ServiceStoppedError) return;
             process.stderr.write(
               `[hydra-bot-messages] reconciling exchange ${id} failed (${describeError(error)})\n`,
             );
@@ -382,7 +400,7 @@ export class ExchangeService {
         // Even a failed pass leaves the sweep armed: the next one retries.
         await this.#armSweep();
       }
-    });
+    }).catch(ignoreStopped);
   }
 
   /**
@@ -402,9 +420,18 @@ export class ExchangeService {
     convId: ConversationId,
     record: SubmissionRecord,
   ): Promise<string | undefined> {
+    return this.#followSubmission(convId, record).catch(ignoreStopped);
+  }
+
+  async #followSubmission(
+    convId: ConversationId,
+    record: SubmissionRecord,
+  ): Promise<string | undefined> {
     if (!this.#started || this.#stopped || this.#harness === undefined) return undefined;
     const requestId = record.requestId;
-    if (requestId === undefined) return undefined;
+    // Only an input is a delivery or a report: a placed or done continue is neither
+    // a placement nor a settlement of anything an exchange sent.
+    if (record.type !== "input" || requestId === undefined) return undefined;
 
     if (requestId.startsWith(BOT_MESSAGE_REQUEST_PREFIX)) {
       const exchange = await this.#findByRequestId(requestId);
@@ -588,9 +615,11 @@ export class ExchangeService {
    * ledger is the fallback, for a bot that no longer exists.
    */
   async itemsFor(convId: ConversationId, nameOf: BotNameLookup): Promise<BotMessageInfo[]> {
-    if (this.#harness === undefined) return [];
+    if (this.#harness === undefined || this.#stopped) return [];
     const botId = String(convId);
     const doc = await this.#harness.snapshot(ExchangesDoc, BACKGROUND_CONTEXT);
+    // The snapshot may resolve after a stop: the commit below must not start then.
+    if (this.#stopped) return [];
     const exchanges = Object.values(doc?.exchanges ?? {}).sort(
       (a, b) => Number(a.id) - Number(b.id),
     );
@@ -689,7 +718,7 @@ export class ExchangeService {
       return;
     }
     if (this.#now() < exchange.deadline) return;
-    const withdrawn = await this.#harness!.abortSubmission(
+    const withdrawn = await this.#live().abortSubmission(
       submission.id,
       BACKGROUND_CONTEXT,
       recipientId,
@@ -763,7 +792,7 @@ export class ExchangeService {
     const opening = await this.#read(id);
     if (!opening || opening.report === null || !isReportOpen(opening)) return;
     const report = opening.report;
-    const conv = await this.#harness!.conversation(
+    const conv = await this.#live().conversation(
       Number(opening.senderId) as ConversationId,
       BACKGROUND_CONTEXT,
     );
@@ -779,6 +808,8 @@ export class ExchangeService {
     const current = await this.#read(id);
     if (!current || !isReportOpen(current)) return;
     let admitted: SubmissionId;
+    // The cached conversation does not check for a stop: this does, right before.
+    this.#live();
     try {
       const submission = await conv.submit(
         {
@@ -805,7 +836,7 @@ export class ExchangeService {
     // input is still queued, so withdraw it rather than let the sender run it.
     const after = await this.#read(id);
     if (!after || !isReportOpen(after)) {
-      await this.#harness!
+      await this.#live()
         .abortSubmission(admitted, BACKGROUND_CONTEXT, Number(opening.senderId) as ConversationId)
         .catch(() => undefined);
       return;
@@ -833,7 +864,7 @@ export class ExchangeService {
 
   /** One commit on the ledger.  A session document is read and written through the Harness's own transaction, so a decision and its record cannot be split. */
   async #commit<T>(change: (tx: Tx, doc: Draft<ExchangesDocValue>) => T | Promise<T>): Promise<T> {
-    return this.#harness!.commit(
+    return this.#live().commit(
       async (tx) => change(tx, await tx.doc(ExchangesDoc)),
       BACKGROUND_CONTEXT,
     );
@@ -848,14 +879,14 @@ export class ExchangeService {
 
   /** The committed record of one exchange, copied: a snapshot's nodes are read-only views. */
   async #read(id: string): Promise<ExchangeRecord | undefined> {
-    const doc = await this.#harness!.snapshot(ExchangesDoc, BACKGROUND_CONTEXT);
+    const doc = await this.#live().snapshot(ExchangesDoc, BACKGROUND_CONTEXT);
     const record = doc?.exchanges[id];
     return record === undefined ? undefined : clone(record);
   }
 
   /** The exchange one of whose two request ids this is, if the ledger still has it. */
   async #findByRequestId(requestId: string): Promise<ExchangeRecord | undefined> {
-    const doc = await this.#harness!.snapshot(ExchangesDoc, BACKGROUND_CONTEXT);
+    const doc = await this.#live().snapshot(ExchangesDoc, BACKGROUND_CONTEXT);
     const found = Object.values(doc?.exchanges ?? {}).find(
       (exchange) => exchange.requestId === requestId || exchange.report?.requestId === requestId,
     );
@@ -867,8 +898,8 @@ export class ExchangeService {
     convId: ConversationId,
     requestId: string,
   ): Promise<SubmissionRecord | undefined> {
-    return this.#harness!.commit(
-      async (tx) => tx.submissionByRequest(convId, requestId),
+    return this.#live().commit(
+      async (tx) => inputRecord(await tx.submissionByRequest(convId, requestId)),
       BACKGROUND_CONTEXT,
     );
   }
@@ -1063,7 +1094,7 @@ export class ExchangeService {
    * nobody has started after an hour must not arrive as if it were new.
    */
   async #admitReservations(): Promise<void> {
-    const doc = await this.#harness!.snapshot(ExchangesDoc, BACKGROUND_CONTEXT);
+    const doc = await this.#live().snapshot(ExchangesDoc, BACKGROUND_CONTEXT);
     for (const exchange of Object.values(doc?.exchanges ?? {})) {
       if (exchange.state !== "reserved") continue;
       const recipientId = Number(exchange.recipientId) as ConversationId;
@@ -1084,11 +1115,13 @@ export class ExchangeService {
           await this.#reconcileReport(exchange.id);
           continue;
         }
-        const conv = await this.#harness!.conversation(recipientId, BACKGROUND_CONTEXT);
+        const conv = await this.#live().conversation(recipientId, BACKGROUND_CONTEXT);
         if (!conv) {
           await this.#move(exchange.id, "failed", { reason: "unreachable" });
           continue;
         }
+        // The conversation above may have been looked up before a stop.
+        this.#live();
         const submission = await conv.submit(
           {
             type: "input",
@@ -1100,6 +1133,7 @@ export class ExchangeService {
         );
         await this.#move(exchange.id, "submitted", { submissionId: Number(submission.id) });
       } catch (error) {
+        if (error instanceof ServiceStoppedError) return;
         process.stderr.write(
           `[hydra-bot-messages] recovering exchange ${exchange.id} failed (${describeError(error)})\n`,
         );
@@ -1574,6 +1608,12 @@ type ScannedCall = { id: string; at: number | undefined };
  * takes — and it is the only path that reads a whole chat's transcript to place an
  * item, which is why it is never taken for a chat that shows no send.
  */
+/** Swallow the stop signal; anything else is a real failure. */
+function ignoreStopped(error: unknown): undefined {
+  if (error instanceof ServiceStoppedError) return undefined;
+  throw error;
+}
+
 class CallAnchors {
   readonly #tx: Tx;
   readonly #chats = new Map<string, Promise<Map<string, ScannedCall[]>>>();
@@ -1672,7 +1712,7 @@ async function entryOfRequest(
   convId: ConversationId,
   requestId: string,
 ): Promise<{ id: string; at: number } | undefined> {
-  const submission = await tx.submissionByRequest(convId, requestId);
+  const submission = inputRecord(await tx.submissionByRequest(convId, requestId));
   const entryId = submission?.entry;
   if (entryId === undefined) return undefined;
   const entry = await tx.entry(entryId);

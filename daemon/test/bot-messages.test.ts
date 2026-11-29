@@ -52,6 +52,7 @@ import type {
   ToolExecutionResult,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { createInMemoryTransportPair } from "@earendil-works/pi-mcp/testing";
 import type { JsonRpcMessage, McpTransport } from "@earendil-works/pi-mcp";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
@@ -341,7 +342,8 @@ describe("the ledger document", () => {
     // reached its recipient, one that did, and a state this version has no rank for.
     const storage = await openNodeSqliteStorage(dbPath);
     const id = await storage.mintId<DocumentId>();
-    await storage.commit(
+    await commitWrites(
+      storage,
       [
         {
           type: "document.create",
@@ -1703,6 +1705,11 @@ describe("crash and replay", () => {
     });
     const a = await f.createBot("Alice");
     const b = await f.createBot("Bob");
+    // pi-durable 1.7 starts scheduling on any submit, so the recipient would answer
+    // before the recovery below: keep its turn in flight, as the test assumes.
+    const gate = makeGate();
+    cleanup.push(async () => gate.release());
+    planTurns(f, {}, { answer: "done", wait: gate });
 
     await expect(f.service.send(sendInput(a, b))).rejects.toThrow("crash after");
     const [reserved] = await f.exchanges();
@@ -1716,6 +1723,35 @@ describe("crash and replay", () => {
     expect(recovered!.submissionId).toBeGreaterThan(0);
     expect(await deliveries(f, b)).toHaveLength(1);
     expect(await f.exchanges()).toHaveLength(1);
+  }, 30_000);
+
+  it("ignores a placed or done continue that carries an exchange's request id", async () => {
+    const f = await makeFixture();
+    const a = await f.createBot("Alice");
+    const b = await f.createBot("Bob");
+    const gate = makeGate();
+    cleanup.push(async () => gate.release());
+    planTurns(f, {}, { answer: "done", wait: gate });
+
+    await f.service.send(sendInput(a, b));
+    const [before] = await f.exchanges();
+    expect(before).toMatchObject({ state: "submitted" });
+
+    // A continue has no input entry: it is neither a placement nor a settlement.
+    for (const status of ["placed", "done"] as const) {
+      const record = {
+        id: 9_000,
+        conversationId: Number(b),
+        type: "continue",
+        status,
+        requestId: before!.requestId,
+        ...(status === "done" ? { answer: 1 } : {}),
+      } as unknown as SubmissionRecord;
+      await f.service.noteSubmission(Number(b) as ConversationId, record);
+    }
+    const [after] = await f.exchanges();
+    expect(after).toMatchObject({ state: "submitted" });
+    expect(after!.submissionId).toBe(before!.submissionId);
   }, 30_000);
 
   it("sends once when the same tool call is made twice", async () => {

@@ -26,7 +26,12 @@ struct RoutineCopyTests {
         )
     }
 
-    private func routine(active: Bool = true, done: Bool = false, nextAt: Date? = nil) -> Routine {
+    private func routine(
+        active: Bool = true,
+        done: Bool = false,
+        nextAt: Date? = nil,
+        pausedReason: String? = nil
+    ) -> Routine {
         Routine(
             id: "r1",
             name: "Morning standup",
@@ -34,7 +39,8 @@ struct RoutineCopyTests {
             whenSummary: "every 30 minutes",
             active: active,
             done: done,
-            nextAt: nextAt
+            nextAt: nextAt,
+            pausedReason: pausedReason
         )
     }
 
@@ -52,6 +58,23 @@ struct RoutineCopyTests {
         let next = Date(timeIntervalSince1970: 1_700_002_700)
         #expect(RoutineCopy.stateLabel(for: routine(active: false, nextAt: next)) == "Paused")
         #expect(RoutineCopy.stateLabel(for: routine(active: false)) == "Paused")
+    }
+
+    @Test("a routine paused because its runner faulted says why and how to recover")
+    func pausedAfterFault() {
+        let label = RoutineCopy.stateLabel(for: routine(active: false, pausedReason: "faulted"))
+        #expect(label == "Paused — stopped after repeated failures; resume to retry")
+        // An unknown reason code falls back to the plain label.
+        #expect(RoutineCopy.stateLabel(for: routine(active: false, pausedReason: "other")) == "Paused")
+    }
+
+    @Test("pausedReason decodes when present and is absent for older daemons")
+    func decodesPausedReason() throws {
+        let base = #"{"id":"r1","name":"n","instruction":"i","whenSummary":"w","active":false,"done":false,"nextAt":null,"runs":[]"#
+        let withReason = try JSONDecoder().decode(Routine.self, from: Data((base + #","pausedReason":"faulted"}"#).utf8))
+        #expect(withReason.pausedReason == "faulted")
+        let without = try JSONDecoder().decode(Routine.self, from: Data((base + "}").utf8))
+        #expect(without.pausedReason == nil)
     }
 
     @Test("a one-off that already ran says Done")

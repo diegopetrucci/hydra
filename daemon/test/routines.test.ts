@@ -68,6 +68,11 @@ import type { AssistantMessage, TranscriptContext } from "@earendil-works/pi-ai"
 import { TEST_BOT_MODEL, createTestModels } from "../src/models.js";
 import { DaemonCore } from "../src/daemon-core.js";
 import { BotWatcher } from "../src/bot-watcher.js";
+import {
+  commitOf as watcherCommit,
+  frame as watcherFrame,
+  makeWatcher as makeFrameWatcher,
+} from "./watcher-frames.js";
 import { NO_REPLY } from "../src/system-prompt.js";
 import { RoutinesDoc, ROUTINE_REQUEST_PREFIX, createRoutinesExtension } from "../src/routines.js";
 import type {
@@ -3101,17 +3106,10 @@ describe("run outcomes", () => {
     expect(kept.map((run) => run.status)).toEqual(["replied", "replied", "replied"]);
   }, 60_000);
 
-  it("hands a submission event to its hooks without letting a throw end the watch", async () => {
+  it("hands a submission record to its hooks without letting a throw end the watch", async () => {
     const seen: string[] = [];
-    const watcher = new BotWatcher(
-      {} as never,
-      7 as never,
-      () => undefined,
-      () => undefined,
-      async () => undefined,
-      ctx,
-      undefined,
-      {
+    const { watcher } = makeFrameWatcher({
+      hooks: {
         submission: (record) => {
           seen.push(`submission:${String(record.id)}`);
           throw new Error("hook boom");
@@ -3121,36 +3119,18 @@ describe("run outcomes", () => {
           throw new Error("hook boom");
         },
       },
-    );
-    const handleEvent = (
-      watcher as unknown as { handleEvent: (ev: unknown, botId: string) => Promise<void> }
-    ).handleEvent.bind(watcher);
+    });
+    await watcher.seedFrame(watcherFrame());
 
-    // A listener's throw ends the watch, so a hook's must never escape.
+    // A hook's throw must never escape the reducer.
     await expect(
-      handleEvent(
-        {
-          type: "submission",
-          record: { id: 4, conversationId: 7, type: "input", status: "queued" },
-        },
-        "7",
+      watcher.commit(
+        watcherCommit({
+          submissions: [{ id: 4, conversationId: 7, type: "input", status: "queued" } as never],
+        }),
       ),
     ).resolves.toBeUndefined();
-    await expect(
-      handleEvent(
-        {
-          type: "snapshot",
-          entries: [],
-          tools: [],
-          nestedTools: [],
-          compactions: [],
-          inbox: [],
-          agent: {},
-          usage: {},
-        },
-        "7",
-      ),
-    ).resolves.toBeUndefined();
+    await expect(watcher.lost(undefined)).resolves.toBeUndefined();
     expect(seen).toEqual(["submission:4", "resync"]);
   });
 });
@@ -3970,6 +3950,35 @@ describe("Run Now admission", () => {
     expect(await routineSubmissions(f, "r1")).toHaveLength(1);
   }, 60_000);
 
+  it("ignores a placed or done continue that carries a run's request id", async () => {
+    const f = await makeFixture({ minIntervalMinutes: 5 });
+    await f.service.create(f.convId, {
+      name: "Manual later",
+      instruction: "Do it.",
+      rule: { kind: "every", minutes: 60 },
+    });
+    await f.service.pause(f.convId, "r1");
+    await say(f, "hold");
+    await waitFor(() => f.prompts.includes("hold"));
+    await f.service.runNow(f.convId, "r1", "c-cont");
+    const [submission] = await routineSubmissions(f, "r1");
+    expect(submission).toMatchObject({ status: "queued" });
+    expect((await routine(f, "r1")).runs[0]).toMatchObject({ status: "queued" });
+
+    // A continue has no input entry: neither a placement nor a settlement of the run.
+    for (const status of ["placed", "done"] as const) {
+      await f.service.noteSubmission(f.convId, {
+        id: 9_000,
+        conversationId: f.convId,
+        type: "continue",
+        status,
+        requestId: submission!.requestId,
+        ...(status === "done" ? { answer: 1 } : {}),
+      } as never);
+    }
+    expect((await routine(f, "r1")).runs[0]).toMatchObject({ status: "queued" });
+  }, 60_000);
+
   it("retries arming the expiry sweep when the arming read itself fails", async () => {
     let failNext = false;
     const f = await makeFixture({
@@ -4255,5 +4264,243 @@ describe("update and resume edge cases", () => {
 
     expect(await f.service.resume(f.convId, "r1")).toMatchObject({ ok: false, code: "done" });
     expect((await routine(f, "r1")).done).toBe(true);
+  }, 60_000);
+});
+
+// ─── A faulted runner pauses its routine visibly ─────────────────────────────
+
+describe("a routine whose runner faulted", () => {
+  it("is paused with a visible reason on restart, and resume starts a new runner", async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), "hydra-routines-"));
+    _tmpDirs.push(tmpDir);
+    const dbPath = join(tmpDir, "harness.sqlite");
+
+    let boom = true;
+    const first = await makeFixture({
+      storage: await openNodeSqliteStorage(dbPath),
+      seams: {
+        beforeWake: async () => {
+          if (boom) throw new Error("wake failed");
+        },
+      },
+    });
+    const created = await first.service.create(first.convId, {
+      name: "Doomed",
+      instruction: "Never runs.",
+      rule: { kind: "every", minutes: 0.02 },
+    });
+    if (!created.ok) throw new Error("create failed");
+    const taskId = (await routine(first, "r1")).taskId;
+    // The wake phase throws, so pi-durable ends the runner faulted.
+    await waitFor(async () => {
+      const task = await first.harness.getTask(taskId as never, ctx);
+      return task?.state.status === "terminal" && task.state.outcome.status === "faulted";
+    });
+    expect((await routine(first, "r1")).active).toBe(true);
+
+    // Live: the harness's fault report pauses it, with the reason on the wire.
+    first.service.onTaskFaulted({
+      kind: "hydra.routine",
+      conversationId: first.convId,
+    });
+    await waitFor(async () => !(await routine(first, "r1")).active);
+    expect((await routine(first, "r1")).pausedReason).toBe("faulted");
+    const listed = await call(first, { id: "l", type: "routines.list", botId: first.botId });
+    const info = (listed as unknown as { result: { routines: Array<{ pausedReason?: string }> } })
+      .result.routines[0]!;
+    expect(info.pausedReason).toBe("faulted");
+
+    // Nothing restarts it: after a restart it is still paused and has no runner.
+    boom = false;
+    await first.core.close();
+    first.service.stop();
+    await first.harness.close(ctx);
+    const second = await makeFixture({
+      storage: await openNodeSqliteStorage(dbPath),
+      botId: first.botId,
+    });
+    await sleep(1500);
+    const paused = await routine(second, "r1");
+    expect(paused).toMatchObject({ active: false, taskId: 0, pausedReason: "faulted", runs: [] });
+
+    expect(await second.service.resume(second.convId, "r1")).toMatchObject({ ok: true });
+    const resumed = await routine(second, "r1");
+    expect(resumed.active).toBe(true);
+    expect(resumed.pausedReason).toBeUndefined();
+    expect(resumed.taskId).not.toBe(taskId);
+  }, 60_000);
+
+  it("is paused by startup recovery when the fault happened while the daemon was down", async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), "hydra-routines-"));
+    _tmpDirs.push(tmpDir);
+    const dbPath = join(tmpDir, "harness.sqlite");
+
+    const first = await makeFixture({
+      storage: await openNodeSqliteStorage(dbPath),
+      seams: {
+        beforeWake: async () => {
+          throw new Error("wake failed");
+        },
+      },
+    });
+    await first.service.create(first.convId, {
+      name: "Doomed",
+      instruction: "Never runs.",
+      rule: { kind: "every", minutes: 0.02 },
+    });
+    const taskId = (await routine(first, "r1")).taskId;
+    await waitFor(async () => {
+      const task = await first.harness.getTask(taskId as never, ctx);
+      return task?.state.status === "terminal" && task.state.outcome.status === "faulted";
+    });
+    await first.core.close();
+    first.service.stop();
+    await first.harness.close(ctx);
+
+    const second = await makeFixture({
+      storage: await openNodeSqliteStorage(dbPath),
+      botId: first.botId,
+    });
+    expect(await routine(second, "r1")).toMatchObject({
+      active: false,
+      taskId: 0,
+      pausedReason: "faulted",
+    });
+  }, 60_000);
+
+  async function faultedNotYetPaused() {
+    const tmpDir = await mkdtemp(join(tmpdir(), "hydra-routines-"));
+    _tmpDirs.push(tmpDir);
+    const state = { boom: true };
+    const fx = await makeFixture({
+      storage: await openNodeSqliteStorage(join(tmpDir, "harness.sqlite")),
+      seams: {
+        beforeWake: async () => {
+          if (state.boom) throw new Error("wake failed");
+        },
+      },
+    });
+    const created = await fx.service.create(fx.convId, {
+      name: "Doomed",
+      instruction: "Never runs.",
+      rule: { kind: "every", minutes: 0.02 },
+    });
+    if (!created.ok) throw new Error("create failed");
+    const taskId = (await routine(fx, "r1")).taskId;
+    await waitFor(async () => {
+      const task = await fx.harness.getTask(taskId as never, ctx);
+      return task?.state.status === "terminal" && task.state.outcome.status === "faulted";
+    });
+    state.boom = false;
+    const report = () =>
+      fx.service.onTaskFaulted({ kind: "hydra.routine", conversationId: fx.convId });
+    return { fx, taskId, report };
+  }
+
+  it("resumes a faulted runner that was not yet paused, whatever the order", async () => {
+    // Fault report after the resume.
+    const a = await faultedNotYetPaused();
+    expect(await a.fx.service.resume(a.fx.convId, "r1")).toMatchObject({ ok: true });
+    a.report();
+    await sleep(300);
+    const afterA = await routine(a.fx, "r1");
+    expect(afterA).toMatchObject({ active: true });
+    expect(afterA.taskId).not.toBe(a.taskId);
+    expect(afterA.pausedReason).toBeUndefined();
+
+    // Fault report racing the resume.
+    const b = await faultedNotYetPaused();
+    b.report();
+    expect(await b.fx.service.resume(b.fx.convId, "r1")).toMatchObject({ ok: true });
+    await sleep(300);
+    const afterB = await routine(b.fx, "r1");
+    expect(afterB).toMatchObject({ active: true });
+    expect(afterB.taskId).not.toBe(b.taskId);
+    expect(afterB.pausedReason).toBeUndefined();
+  }, 60_000);
+
+  it("keeps an edited faulted routine paused until an explicit resume", async () => {
+    const a = await faultedNotYetPaused();
+    expect(await a.fx.service.update(a.fx.convId, "r1", { name: "Renamed" })).toMatchObject({
+      ok: true,
+    });
+    a.report();
+    await sleep(300);
+    expect(await routine(a.fx, "r1")).toMatchObject({
+      name: "Renamed",
+      active: false,
+      taskId: 0,
+      pausedReason: "faulted",
+    });
+    expect(await a.fx.service.resume(a.fx.convId, "r1")).toMatchObject({ ok: true });
+    const resumed = await routine(a.fx, "r1");
+    expect(resumed.active).toBe(true);
+    expect(resumed.pausedReason).toBeUndefined();
+
+    const b = await faultedNotYetPaused();
+    b.report();
+    await b.fx.service.update(b.fx.convId, "r1", { name: "Renamed" });
+    await sleep(300);
+    expect(await routine(b.fx, "r1")).toMatchObject({
+      active: false,
+      taskId: 0,
+      pausedReason: "faulted",
+    });
+  }, 60_000);
+
+  /** A harness whose next commit first waits for the runner to fault. */
+  async function faultBeforeCommit() {
+    const tmpDir = await mkdtemp(join(tmpdir(), "hydra-routines-"));
+    _tmpDirs.push(tmpDir);
+    const state = { boom: false };
+    const fx = await makeFixture({
+      storage: await openNodeSqliteStorage(join(tmpDir, "harness.sqlite")),
+      seams: {
+        beforeWake: async () => {
+          if (state.boom) throw new Error("wake failed");
+        },
+      },
+    });
+    await fx.service.create(fx.convId, {
+      name: "Doomed",
+      instruction: "Never runs.",
+      rule: { kind: "every", minutes: 0.02 },
+    });
+    const taskId = (await routine(fx, "r1")).taskId;
+    const commit = fx.harness.commit.bind(fx.harness);
+    let armed = true;
+    (fx.harness as { commit: unknown }).commit = async (...args: Parameters<typeof commit>) => {
+      if (armed) {
+        armed = false;
+        state.boom = true;
+        await waitFor(async () => {
+          const task = await fx.harness.getTask(taskId as never, ctx);
+          return task?.state.status === "terminal" && task.state.outcome.status === "faulted";
+        });
+        state.boom = false;
+      }
+      return commit(...args);
+    };
+    return { fx, taskId };
+  }
+
+  it("resume sees a fault committed after the routine was looked up", async () => {
+    const { fx, taskId } = await faultBeforeCommit();
+    expect(await fx.service.resume(fx.convId, "r1")).toMatchObject({ ok: true });
+    const after = await routine(fx, "r1");
+    expect(after.active).toBe(true);
+    expect(after.taskId).not.toBe(taskId);
+  }, 60_000);
+
+  it("an edit sees a fault committed after the routine was looked up", async () => {
+    const { fx } = await faultBeforeCommit();
+    expect(await fx.service.update(fx.convId, "r1", { name: "Renamed" })).toMatchObject({
+      ok: true,
+    });
+    expect(await routine(fx, "r1")).toMatchObject({
+      active: false,
+      taskId: 0,
+      pausedReason: "faulted",
+    });
   }, 60_000);
 });

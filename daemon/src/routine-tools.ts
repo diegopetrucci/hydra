@@ -25,7 +25,7 @@ import type {
   ToolExecutionResult,
   ToolRegistration,
 } from "@earendil-works/pi-durable";
-import type { Context } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 import { latestUserInputIsHuman, NOT_REQUESTED_TEXT } from "./user-input.js";
 import { fmtLocalTime, whenSummary } from "./routines-rules.js";
 import type { RoutineRecord, RoutineService } from "./routines.js";

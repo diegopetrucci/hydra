@@ -16,8 +16,12 @@
  * line, and Claude Code tool names. API keys get none of this.
  */
 
-import { createModels as piCreateModels, InMemoryCredentialStore } from "@earendil-works/pi-ai";
-import type { CredentialStore, MutableModels } from "@earendil-works/pi-ai";
+import {
+  createModels as piCreateModels,
+  InMemoryCredentialStore,
+  isModelType,
+} from "@earendil-works/pi-ai";
+import type { CredentialStore, Model, MutableModels, Provider } from "@earendil-works/pi-ai";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { registerBunOAuthFlows } from "@earendil-works/pi-ai/bun-oauth";
 
@@ -39,6 +43,45 @@ export type BotModel = {
  */
 export const BOT_MODEL: BotModel = { provider: "anthropic", modelId: "claude-sonnet-5-5" };
 
+/**
+ * Anthropic message threads are off for every Anthropic model: pi-ai turns them
+ * on by default for api.anthropic.com requests that carry a session id, which
+ * adds a thread beta and a request body Hydra does not use. An explicit `false`
+ * wins over that default; the model's other compat fields are kept. This is
+ * model-scoped, so it applies to API-key requests as well as OAuth ones.
+ */
+type AnthropicModel = Model<"anthropic-messages">;
+
+function withoutMessageThreads(model: AnthropicModel): AnthropicModel {
+  return { ...model, compat: { ...model.compat, supportsMessageThreads: false } };
+}
+
+/** The Anthropic provider with the threads override applied to its catalog. */
+function anthropicProviderWithoutThreads(): Provider<"anthropic-messages"> {
+  const base = anthropicProvider();
+  const cache = new WeakMap<object, AnthropicModel>();
+  const override = (model: AnthropicModel): AnthropicModel => {
+    let overridden = cache.get(model);
+    if (!overridden) {
+      overridden = withoutMessageThreads(model);
+      cache.set(model, overridden);
+    }
+    return overridden;
+  };
+  return {
+    ...base,
+    getModels: () => base.getModels().map(override),
+    ...(base.getAllModels
+      ? {
+          getAllModels: () =>
+            base.getAllModels!().map((model) =>
+              isModelType(model, "chat") ? override(model) : model,
+            ),
+        }
+      : {}),
+  };
+}
+
 /** Build a production Models collection backed by the Anthropic provider. */
 export function createModels(credentials?: CredentialStore): MutableModels {
   const store = credentials ?? new InMemoryCredentialStore();
@@ -50,7 +93,7 @@ export function createModels(credentials?: CredentialStore): MutableModels {
   // "Login failed." immediately. registerBunOAuthFlows() provides statically
   // imported flow loaders that work at bundle time.
   registerBunOAuthFlows();
-  models.setProvider(anthropicProvider());
+  models.setProvider(anthropicProviderWithoutThreads());
   return models;
 }
 

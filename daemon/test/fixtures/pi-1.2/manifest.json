@@ -1,0 +1,30 @@
+{
+  "piDurable": "1.2.0",
+  "botId": "2",
+  "routines": {
+    "future": {
+      "id": "r1",
+      "name": "Future routine",
+      "nextAt": 2426695081123
+    },
+    "overdue": {
+      "id": "r2",
+      "name": "Overdue routine",
+      "nextAt": 1764439081127
+    },
+    "dispatch": {
+      "id": "r3",
+      "name": "Dispatching routine",
+      "runId": "s-1795971482362",
+      "requestId": "hydra-routine-r3-s-1795971482362"
+    }
+  },
+  "ciWatch": {
+    "includeLogs": false,
+    "failingPr": "acme/api#7",
+    "failingCheck": "unit"
+  },
+  "queuedSubmission": {
+    "requestId": "hydra-ci-fixture-queued"
+  }
+}

@@ -48,6 +48,7 @@ export const BotsRegistryDoc = defineDoc<{ bots: Record<string, Record<string, s
   kind: "hydra.bots-registry",
   version: 1,
   scope: "session",
+  checkpointWhen: () => false,
   initial: () => ({ bots: {} }),
 });
 
