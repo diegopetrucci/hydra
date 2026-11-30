@@ -333,6 +333,8 @@ export interface WatcherLimits {
   pageSize?: number;
 }
 
+const MAX_RECOVERY_ATTEMPTS = 3;
+
 type QueueItem =
   /** `inserted`: every entry the commit appended, from the view's insertion op (the window may trim them). */
   | { kind: "view"; value: ConversationView; inserted: EntryRecord[] }
@@ -369,6 +371,8 @@ export class BotWatcher {
   private inflight?: InFlight;
   /** Newest entry the view has delivered; entries are found by id, never by position. */
   private viewCursor = 0;
+  private failedRecovery: { kind: "lost"; value: ConversationView | undefined } | undefined;
+  private recoveryAttempts = 0;
   /** Newest entry at attach: older ones are history, reported by resync. */
   private baseline = 0;
   private seenFailure?: string;
@@ -586,11 +590,14 @@ export class BotWatcher {
       await Promise.resolve();
       try {
         while (this.queue.length > 0 && !this.stopped) {
-          const item = this.queue.shift()!;
+          // A recovery that failed is redone before any later frame is applied.
+          const item: QueueItem = this.failedRecovery ?? this.queue.shift()!;
+          if (item.kind === "lost") this.failedRecovery = undefined;
           try {
             await this.process(item);
           } catch (error) {
             this.logFailure("handling a frame", error);
+            if (item.kind === "lost") this.noteFailedRecovery(item);
           }
         }
       } finally {
@@ -610,6 +617,17 @@ export class BotWatcher {
       case "lost":
         return this.recover(item.value);
     }
+  }
+
+  /** Keep a failed recovery for a bounded redo; past the bound, followers re-read durable state. */
+  private noteFailedRecovery(item: { kind: "lost"; value: ConversationView | undefined }): void {
+    const attempts = (this.recoveryAttempts += 1);
+    if (attempts >= MAX_RECOVERY_ATTEMPTS) {
+      this.recoveryAttempts = 0;
+      this.reportResync();
+      return;
+    }
+    this.failedRecovery = item;
   }
 
   private logFailure(what: string, error: unknown): void {
@@ -665,6 +683,7 @@ export class BotWatcher {
       if (this.stopped) return;
       this.setActivity(this.desiredActivity(live));
     }
+    this.recoveryAttempts = 0;
     this.reportResync();
   }
 

@@ -779,6 +779,61 @@ describe("dropped frames", () => {
     expect(resyncs).toEqual(["resync"]);
   });
 
+  /** A harness whose first `failures` entry reads reject, then serve `stored`. */
+  function flakyHarness(stored: ReturnType<typeof assistantEntry>[], failures: number) {
+    let remaining = failures;
+    return {
+      conversation: async () => ({
+        entries: async (query: { minEntryId: number }) => {
+          if (remaining > 0) {
+            remaining -= 1;
+            throw new Error("read failed");
+          }
+          return { items: stored.filter((entry) => Number(entry.id) >= query.minEntryId) };
+        },
+      }),
+    };
+  }
+
+  it("redoes a failed recovery before the next frame, announcing the missed entries once", async () => {
+    const stored = [assistantEntry(11, "One"), assistantEntry(12, "Two")];
+    const resyncs: string[] = [];
+    const { watcher, emitted } = makeWatcher({
+      harness: flakyHarness(stored, 1),
+      hooks: { resync: () => resyncs.push("resync") },
+    });
+    await watcher.seedFrame(frame({ entries: [assistantEntry(10, "Old")] }));
+
+    watcher["enqueue"]({ kind: "lost", value: frame({ entries: stored }) });
+    await watcher.drained();
+    expect(completed(emitted)).toEqual([]);
+    expect(resyncs).toEqual([]);
+
+    watcher.observe(frame({ entries: stored, run: { inputs: [1] } }));
+    await watcher.drained();
+
+    expect(completed(emitted).map((e) => e.message.id)).toEqual(["11", "12"]);
+    expect(resyncs).toEqual(["resync"]);
+  });
+
+  it("still reports a resync when recovery keeps failing", async () => {
+    const stored = [assistantEntry(11, "One")];
+    const resyncs: string[] = [];
+    const { watcher } = makeWatcher({
+      harness: flakyHarness(stored, 100),
+      hooks: { resync: () => resyncs.push("resync") },
+    });
+    await watcher.seedFrame(frame({ entries: [assistantEntry(10, "Old")] }));
+
+    watcher["enqueue"]({ kind: "lost", value: frame({ entries: stored }) });
+    for (let index = 0; index < 6; index += 1) {
+      watcher.observe(frame({ entries: stored, run: { inputs: [index + 1] } }));
+      await watcher.drained();
+    }
+
+    expect(resyncs).toEqual(["resync"]);
+  });
+
   /** A watcher over stored entries and submission records, with a stream of `partial` open for submission 1. */
   async function streamingOver(
     stored: ReturnType<typeof assistantEntry>[],

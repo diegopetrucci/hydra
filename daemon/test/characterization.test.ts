@@ -273,6 +273,7 @@ async function makeRig(
   const { core, events } = await build();
   cleanup.push(async () => {
     hold.release();
+    held?.release();
     await harness.close(ctx);
   });
 
