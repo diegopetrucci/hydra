@@ -28,10 +28,9 @@ import type {
   ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
-import { Type } from "@earendil-works/pi-ai";
 import { toLlmContent } from "@earendil-works/pi-mcp";
 import type { Tool } from "@earendil-works/pi-mcp";
-import type { Context } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 import { CONNECTORS, ConnectorError } from "./connectors.js";
 import type { ConnectorManager } from "./connectors.js";
 import { isBotMessageDeliveryTurn } from "./bot-messages.js";
@@ -111,11 +110,11 @@ function buildConnectorExtension(
       defineTool({
         name,
         description: mcp.description ?? `${connectorName} tool ${mcpName}`,
-        parameters: Type.Unsafe<Record<string, unknown>>({
+        parameters: {
           ...schema,
           type: "object",
           properties: (schema["properties"] as Record<string, unknown> | undefined) ?? {},
-        }),
+        },
         deferred: true,
         // replay stays the default ("unsafe"): an interrupted call may have written.
         outputLimits: { maxBytes: 50 * 1024, maxLines: 2000, retain: "head" },

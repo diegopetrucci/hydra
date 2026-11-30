@@ -12,15 +12,8 @@
 
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { webToolsExtension, WEB_TOOL_NAMES } from "../src/web-tools.js";
-import { BotWatcher, computeToolLabel, isTaskFailedAuthError } from "../src/bot-watcher.js";
-import type { AgentEvent } from "@earendil-works/pi-durable";
-
-/** Exposes the protected event handler so tests can feed events directly. */
-class TestBotWatcher extends BotWatcher {
-  dispatch(ev: unknown, botId: string): Promise<void> {
-    return this.handleEvent(ev as AgentEvent, botId);
-  }
-}
+import { computeToolLabel, isTaskFailedAuthError } from "../src/bot-watcher.js";
+import { assistantEntry, frame, makeWatcher } from "./watcher-frames.js";
 
 // ─── Network guard ────────────────────────────────────────────────────────────
 
@@ -149,282 +142,182 @@ describe("computeToolLabel – activity label generation", () => {
   });
 });
 
-// ─── Budget reset (run_start callback) ───────────────────────────────────────
+// ─── Budget reset (new run) ──────────────────────────────────────────────────
 
 describe("budget reset per reply", () => {
-  it("BotWatcher calls onRunStart exactly once for each run_start event", async () => {
-    // Use the BotWatcher class directly to verify the callback contract without
-    // needing a real Harness or network.  We reach the private handleEvent
-    // method by accessing it as unknown.
-    const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
-
-    const emitted: unknown[] = [];
+  it("BotWatcher calls onRunStart exactly once for each new run", async () => {
     let runStartCallCount = 0;
-
-    // Construct a minimal BotWatcher.  The Harness argument is never used in
-    // handleEvent (only in start/stop which we don't call here).
-    const watcher = new TestBotWatcher(
-      /* harness  */ {} as never,
-      /* convId   */ 42 as never,
-      /* emitFn   */ (ev) => emitted.push(ev),
-      /* getBot   */ () => undefined,
-      /* updateLastMessage */ async () => {},
-      /* ctx      */ BACKGROUND_CONTEXT,
-      /* onRunStart */ () => {
+    const { watcher, emitted } = makeWatcher({
+      onRunStart: () => {
         runStartCallCount++;
       },
+    });
+    await watcher.seedFrame(frame());
+
+    // Run 1 (with a folded steer and a tool round), its end, then run 2: the
+    // view observer is what resets the budget, synchronously, per run.
+    watcher.observe(frame({ run: { inputs: [1] } }));
+    watcher.observe(frame({ run: { inputs: [1, 2] } }));
+    watcher.observe(
+      frame({
+        run: { inputs: [1, 2] },
+        tools: [{ callId: "c1", name: "web_search", status: "running" }],
+      }),
     );
-
-    // Access private handleEvent via unknown cast.
-    const handleEvent = watcher.dispatch.bind(watcher);
-
-    // Fire two run_start events to verify the counter increments correctly.
-    await handleEvent({ type: "run_start", inputs: [] }, "42");
-    await handleEvent({ type: "run_start", inputs: [] }, "42");
-
+    expect(runStartCallCount).toBe(1);
+    watcher.observe(frame({}));
+    watcher.observe(frame({ run: { inputs: [3] } }));
     expect(runStartCallCount).toBe(2);
 
-    // Verify the thinking activity event is still emitted.
-    const thinkingEvents = emitted.filter(
-      (e) =>
-        (e as { event?: string }).event === "bot.activity" &&
-        (e as { activity?: string }).activity === "thinking",
-    );
-    expect(thinkingEvents.length).toBe(2);
+    // A successor starting in the same commit as its predecessor's end is a new run too.
+    watcher.observe(frame({ run: { inputs: [4] } }));
+    expect(runStartCallCount).toBe(3);
+
+    // Replaying frames through the reducer never resets it, and thinking is announced.
+    await watcher.view(frame({ run: { inputs: [4] } }));
+    expect(runStartCallCount).toBe(3);
+    expect(
+      emitted.filter((e) => e.event === "bot.activity" && e.activity === "thinking"),
+    ).toHaveLength(1);
   });
 
-  it("onRunStart is not called for turn_start (only run_start triggers budget reset)", async () => {
-    const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
-
+  it("does not reset the budget at attach, for an answered run draining, or for a tool round", async () => {
     let runStartCallCount = 0;
-
-    const watcher = new TestBotWatcher(
-      {} as never,
-      1 as never,
-      () => {},
-      () => undefined,
-      async () => {},
-      BACKGROUND_CONTEXT,
-      () => {
-        runStartCallCount++;
-      },
+    const { watcher } = makeWatcher({ onRunStart: () => void runStartCallCount++ });
+    // Attached mid-run: that run began before this watcher existed.
+    await watcher.seedFrame(frame({ run: { inputs: [1] } }));
+    watcher.observe(frame({ run: { inputs: [1] } }));
+    watcher.observe(frame({ run: { inputs: [] } }));
+    watcher.observe(
+      frame({ run: { inputs: [1] }, tools: [{ callId: "c", name: "ping", status: "running" }] }),
     );
-
-    const handleEvent = watcher.dispatch.bind(watcher);
-
-    await handleEvent({ type: "turn_start" }, "1");
     expect(runStartCallCount).toBe(0);
+  });
+
+  it("contains an onRunStart that throws", async () => {
+    const { watcher } = makeWatcher({
+      onRunStart: () => {
+        throw new Error("budget boom");
+      },
+    });
+    await watcher.seedFrame(frame());
+    expect(() => watcher.observe(frame({ run: { inputs: [1] } }))).not.toThrow();
   });
 });
 
 // ─── Tool-call activity event routing ────────────────────────────────────────
 
-describe("tool_execution_start activity event", () => {
+describe("tool slot activity event", () => {
   it("emits bot.activity with activity:'tool', correct tool name and label", async () => {
-    const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+    const { watcher, emitted } = makeWatcher();
+    await watcher.seedFrame(frame());
 
-    const emitted: unknown[] = [];
-
-    const watcher = new TestBotWatcher(
-      {} as never,
-      7 as never,
-      (ev) => emitted.push(ev),
-      () => undefined,
-      async () => {},
-      BACKGROUND_CONTEXT,
+    // The model's call, with its arguments, then its running slot.
+    await watcher.view(
+      frame({
+        run: { inputs: [1] },
+        entries: [
+          assistantEntry(10, "", {
+            toolCalls: [{ id: "c1", name: "web_search", args: { query: "TypeScript" } }],
+          }),
+        ],
+        tools: [{ callId: "c1", name: "web_search", status: "running" }],
+      }),
     );
 
-    const handleEvent = watcher.dispatch.bind(watcher);
-
-    await handleEvent(
-      {
-        type: "tool_execution_start",
-        toolCallId: "c1",
-        toolName: "web_search",
-        args: { query: "TypeScript" },
-      },
-      "7",
-    );
-
-    const activityEvent = emitted[0] as {
-      event: string;
-      activity: string;
-      tool: string;
-      label: string;
-    };
-    expect(activityEvent.event).toBe("bot.activity");
-    expect(activityEvent.activity).toBe("tool");
-    expect(activityEvent.tool).toBe("web_search");
-    expect(activityEvent.label).toBe("Searching the web");
+    const activityEvent = emitted.find((e) => e.event === "bot.activity" && e.activity === "tool");
+    expect(activityEvent).toMatchObject({
+      event: "bot.activity",
+      activity: "tool",
+      tool: "web_search",
+      label: "Searching the web",
+    });
+    // The query is never part of a label.
+    expect(JSON.stringify(emitted)).not.toContain("TypeScript");
   });
 
   it("emits 'Reading <host>' label for fetch_content with a single URL", async () => {
-    const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
-
-    const emitted: unknown[] = [];
-
-    const watcher = new TestBotWatcher(
-      {} as never,
-      8 as never,
-      (ev) => emitted.push(ev),
-      () => undefined,
-      async () => {},
-      BACKGROUND_CONTEXT,
+    const { watcher, emitted } = makeWatcher();
+    await watcher.seedFrame(frame());
+    await watcher.view(
+      frame({
+        run: { inputs: [1] },
+        entries: [
+          assistantEntry(10, "", {
+            toolCalls: [
+              { id: "c2", name: "fetch_content", args: { url: "https://nodejs.org/en/docs" } },
+            ],
+          }),
+        ],
+        tools: [{ callId: "c2", name: "fetch_content", status: "running" }],
+      }),
     );
 
-    const handleEvent = watcher.dispatch.bind(watcher);
+    expect(emitted.find((e) => e.event === "bot.activity" && e.activity === "tool")).toMatchObject({
+      label: "Reading nodejs.org",
+    });
+  });
 
-    await handleEvent(
-      {
-        type: "tool_execution_start",
-        toolCallId: "c2",
-        toolName: "fetch_content",
-        args: { url: "https://nodejs.org/en/docs" },
-      },
-      "8",
+  it("falls back to a safe label when the call's arguments were never seen", async () => {
+    const { watcher, emitted } = makeWatcher();
+    await watcher.seedFrame(frame({ run: { inputs: [1] } }));
+    await watcher.view(
+      frame({
+        run: { inputs: [1] },
+        tools: [{ callId: "unseen", name: "fetch_content", status: "running" }],
+      }),
     );
-
-    const activityEvent = emitted[0] as { label: string };
-    expect(activityEvent.label).toBe("Reading nodejs.org");
+    expect(emitted.find((e) => e.event === "bot.activity" && e.activity === "tool")).toMatchObject({
+      label: "Fetching content",
+    });
   });
 });
 
 //
 
-describe("item 2  task_failed auth classification", () => {
-  it("auth error message is classified as auth_required; bot.activity idle is emitted", async () => {
-    const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+describe("run failure auth classification", () => {
+  const failed = (detail: string) => ({ taskId: 1, inputs: [1], reason: "model_error", detail });
 
-    const emitted: unknown[] = [];
-    const watcher = new TestBotWatcher(
-      {} as never,
-      99 as never,
-      (ev) => emitted.push(ev),
-      () => undefined,
-      async () => {},
-      BACKGROUND_CONTEXT,
-    );
-    const handleEvent = watcher.dispatch.bind(watcher);
+  it("auth error detail is classified as auth_required; bot.activity idle is emitted", async () => {
+    const { watcher, emitted } = makeWatcher();
+    await watcher.seedFrame(frame({ run: { inputs: [1] } }));
+    await watcher.view(frame({ failure: failed("API key auth failed for provider anthropic") }));
 
-    // Simulate a task_failed with an auth error message from pi-ai resolve.js.
-    await handleEvent(
-      {
-        type: "task_failed",
-        taskId: 1,
-        kind: "pi.generation",
-        message: "API key auth failed for provider anthropic",
-      },
-      "99",
-    );
-
-    const errorEvent = emitted.find((e) => (e as { event?: string }).event === "bot.error") as
-      | { code: string; message: string }
-      | undefined;
-    expect(errorEvent?.code).toBe("auth_required");
-    expect(errorEvent?.message).toBe("Anthropic API key is missing or invalid.");
-
+    const errorEvent = emitted.find((e) => e.event === "bot.error");
+    expect(errorEvent).toMatchObject({
+      code: "auth_required",
+      message: "Anthropic API key is missing or invalid.",
+    });
     // bot.activity idle must be emitted after the error.
-    const idleEvent = emitted.find(
-      (e) =>
-        (e as { event?: string }).event === "bot.activity" &&
-        (e as { activity?: string }).activity === "idle",
-    );
-    expect(idleEvent).toBeDefined();
+    expect(emitted.at(-1)).toMatchObject({ event: "bot.activity", activity: "idle" });
   });
 
-  it("oauth error message is classified as auth_required", async () => {
-    const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
-
-    const emitted: unknown[] = [];
-    const watcher = new TestBotWatcher(
-      {} as never,
-      100 as never,
-      (ev) => emitted.push(ev),
-      () => undefined,
-      async () => {},
-      BACKGROUND_CONTEXT,
-    );
-    const handleEvent = watcher.dispatch.bind(watcher);
-
-    await handleEvent(
-      {
-        type: "task_failed",
-        taskId: 2,
-        kind: "pi.generation",
-        message: "OAuth refresh failed for anthropic",
-      },
-      "100",
-    );
-
-    const errorEvent = emitted.find((e) => (e as { event?: string }).event === "bot.error") as
-      | { code: string }
-      | undefined;
-    expect(errorEvent?.code).toBe("auth_required");
+  it("oauth error detail is classified as auth_required", async () => {
+    const { watcher, emitted } = makeWatcher();
+    await watcher.seedFrame(frame({ run: { inputs: [1] } }));
+    await watcher.view(frame({ failure: failed("OAuth refresh failed for anthropic") }));
+    expect(emitted.find((e) => e.event === "bot.error")).toMatchObject({ code: "auth_required" });
   });
 
-  it("generic error message is classified as generation_failed; idle is still emitted", async () => {
-    const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  it("generic error detail is classified as generation_failed; idle is still emitted", async () => {
+    const { watcher, emitted } = makeWatcher();
+    await watcher.seedFrame(frame({ run: { inputs: [1] } }));
+    await watcher.view(frame({ failure: failed("Context window exceeded") }));
 
-    const emitted: unknown[] = [];
-    const watcher = new TestBotWatcher(
-      {} as never,
-      101 as never,
-      (ev) => emitted.push(ev),
-      () => undefined,
-      async () => {},
-      BACKGROUND_CONTEXT,
-    );
-    const handleEvent = watcher.dispatch.bind(watcher);
-
-    await handleEvent(
-      { type: "task_failed", taskId: 3, kind: "pi.generation", message: "Context window exceeded" },
-      "101",
-    );
-
-    const errorEvent = emitted.find((e) => (e as { event?: string }).event === "bot.error") as
-      | { code: string; message: string }
-      | undefined;
-    expect(errorEvent?.code).toBe("generation_failed");
-    expect(errorEvent?.message).toBe("Generation failed.");
+    expect(emitted.find((e) => e.event === "bot.error")).toMatchObject({
+      code: "generation_failed",
+      message: "Generation failed.",
+    });
     // No raw upstream message.
     expect(JSON.stringify(emitted)).not.toContain("Context window exceeded");
-
-    // bot.activity idle is emitted after any task_failed.
-    const idleEvent = emitted.find(
-      (e) =>
-        (e as { event?: string }).event === "bot.activity" &&
-        (e as { activity?: string }).activity === "idle",
-    );
-    expect(idleEvent).toBeDefined();
+    expect(emitted.at(-1)).toMatchObject({ event: "bot.activity", activity: "idle" });
   });
 
-  it("item 3  raw upstream message does not appear in any bot.error event", async () => {
-    const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
-
+  it("raw upstream detail does not appear in any bot.error event", async () => {
     const SENTINEL = "SENTINEL_RAW_ERROR_sk_live_abc123";
-    const emitted: unknown[] = [];
-    const watcher = new TestBotWatcher(
-      {} as never,
-      102 as never,
-      (ev) => emitted.push(ev),
-      () => undefined,
-      async () => {},
-      BACKGROUND_CONTEXT,
-    );
-    const handleEvent = watcher.dispatch.bind(watcher);
-
-    // Simulate a task_failed whose message contains a raw upstream secret.
-    await handleEvent(
-      {
-        type: "task_failed",
-        taskId: 4,
-        kind: "pi.generation",
-        message: `HTTP error 503: ${SENTINEL}`,
-      },
-      "102",
-    );
-
-    // The sentinel must not appear in any emitted event.
+    const { watcher, emitted } = makeWatcher();
+    await watcher.seedFrame(frame({ run: { inputs: [1] } }));
+    await watcher.view(frame({ failure: failed(`HTTP error 503: ${SENTINEL}`) }));
     expect(JSON.stringify(emitted)).not.toContain(SENTINEL);
   });
 });

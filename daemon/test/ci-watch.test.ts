@@ -26,7 +26,13 @@ import {
   ToolResultEntry,
   createRegistry,
 } from "@earendil-works/pi-durable";
-import type { ConversationId, Cursor, EntryRecord, Storage } from "@earendil-works/pi-durable";
+import type {
+  ConversationId,
+  Cursor,
+  EntryRecord,
+  Report,
+  Storage,
+} from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import type { FauxProviderHandle, FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
@@ -214,16 +220,32 @@ function makeResponder(f: { wakes: string[]; calls: { n: number } }): FauxRespon
 async function makeFixture(
   configure?: (gh: FakeGh) => void,
   reopen?: { storage: Storage; botId?: string },
+  options?: { pollMs?: number; wireReport?: boolean },
 ): Promise<Fixture> {
   const { models, faux } = await createTestModels();
   const gh = new FakeGh();
   configure?.(gh);
-  const { extension, setHarness } = createCiWatchExtension({ pollMs: POLL_MS, runGh: gh.run });
+  const { extension, setHarness, onTaskFaulted } = createCiWatchExtension({
+    pollMs: options?.pollMs ?? POLL_MS,
+    runGh: gh.run,
+  });
   const registry = createRegistry();
   registry.install(extension);
   const harness = await Harness.open(
     reopen?.storage ?? new MemoryStorage(),
-    { models, registry, settings: { progress: { partialIntervalMs: 100, outputIntervalMs: 100 } } },
+    {
+      models,
+      registry,
+      settings: { progress: { partialIntervalMs: 100, outputIntervalMs: 100 } },
+      // The daemon's wiring: the harness reports a faulted task to the watch.
+      ...(options?.wireReport
+        ? {
+            onReport: (report: Report) => {
+              if (report.kind === "task_faulted") onTaskFaulted(report.task);
+            },
+          }
+        : {}),
+    },
     ctx,
   );
   setHarness(harness);
@@ -861,5 +883,77 @@ describe("wake message formats", () => {
     expect(msg).toBe(`${failureMessage(false, items)}\n\nLOG1\n\nLOG2`);
     expect(msg.indexOf(instruction)).toBeLessThan(msg.indexOf("LOG1"));
     expect(withLogBlocks("m", [])).toBe("m");
+  });
+});
+
+describe("a CI watch whose task faulted", () => {
+  it("is cleared and logged, so the bot can be asked to watch again", async () => {
+    // A NaN poll interval makes the first poll's checkpoint unstorable: the phase
+    // throws and pi-durable ends the task faulted, like a restart-limited one.
+    const f = await makeFixture(undefined, undefined, { pollMs: Number.NaN });
+    await say(f, "watch");
+    await waitFor(async () => Object.keys((await readDoc(f))?.watches ?? {}).length === 1);
+    const [oldId] = Object.keys((await readDoc(f))!.watches);
+    await waitFor(async () => {
+      const task = await f.harness.getTask(Number(oldId) as never, ctx);
+      return task?.state.status === "terminal" && task.state.outcome.status === "faulted";
+    });
+    // It is still registered, so without handling the bot could never watch again.
+    expect(Object.keys((await readDoc(f))!.watches)).toEqual([oldId]);
+
+    await say(f, "watch");
+    await waitFor(async () => (await toolResults(f)).length === 2);
+    const results = await toolResults(f);
+    expect(results[1]!.text).toContain("Watching CI");
+    expect(results[1]!.text).not.toContain("Already");
+    const ids = Object.keys((await readDoc(f))!.watches);
+    expect(ids).toHaveLength(1);
+    expect(ids[0]).not.toBe(oldId);
+  }, 30_000);
+
+  it("is removed and logged by the harness report, before any user request", async () => {
+    const logs: string[] = [];
+    const realWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array): boolean => {
+      logs.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      const f = await makeFixture(undefined, undefined, { pollMs: Number.NaN, wireReport: true });
+      await say(f, "watch");
+      await waitFor(async () => logs.some((l) => l.includes("faulted; watch cleared")));
+      // No further user request was made: the report alone cleared the entry.
+      expect(Object.keys((await readDoc(f))?.watches ?? {})).toEqual([]);
+      expect((await toolResults(f)).length).toBe(1);
+      // Nothing replaced it: no watch exists until someone asks again.
+      await new Promise<void>((r) => setTimeout(r, 300));
+      expect(Object.keys((await readDoc(f))?.watches ?? {})).toEqual([]);
+    } finally {
+      process.stderr.write = realWrite;
+    }
+  }, 30_000);
+
+  it("logs a failed cleanup without the raw error text", () => {
+    const logs: string[] = [];
+    const realWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array): boolean => {
+      logs.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write;
+    return (async () => {
+      try {
+        const { setHarness, onTaskFaulted } = createCiWatchExtension();
+        setHarness({
+          snapshot: async () => {
+            throw new Error("token=SECRET-VALUE");
+          },
+        } as never);
+        onTaskFaulted({ id: 1, kind: "hydra.ciwatch", conversationId: 1 });
+        await waitFor(async () => logs.some((l) => l.includes("fault cleanup failed")));
+      } finally {
+        process.stderr.write = realWrite;
+      }
+      expect(logs.join("")).not.toContain("SECRET-VALUE");
+    })();
   });
 });

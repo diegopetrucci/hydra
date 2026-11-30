@@ -74,7 +74,7 @@ function msgText(content: unknown): string {
 /** `hydra.checkin` as the schedules build registered it: a sleeping loop. */
 const LegacyCheckInTask = defineTask<
   { what: string; firstAt: number },
-  { phase: "sleep"; nextAt: number },
+  { phase: "sleep" | "wake"; nextAt: number },
   void
 >({
   name: LEGACY_CHECKIN_TASK_KIND,
@@ -82,14 +82,12 @@ const LegacyCheckInTask = defineTask<
   initial: (input) => ({ phase: "sleep", nextAt: input.firstAt }),
   phases: {
     sleep: async (task, rt, phaseCtx) => {
-      await rt.sleep(task.state.checkpoint.nextAt, phaseCtx);
-      await rt.commit(
-        async () => ({
-          status: "running" as const,
-          checkpoint: { phase: "sleep" as const, nextAt: rt.now() + 60 * 60_000 },
-        }),
-        phaseCtx,
-      );
+      const { nextAt } = task.state.checkpoint;
+      await rt.sleepUntil(nextAt, { phase: "wake", nextAt }, phaseCtx);
+    },
+    wake: async (_task, rt, phaseCtx) => {
+      const nextAt = rt.now() + 60 * 60_000;
+      await rt.sleepUntil(nextAt, { phase: "sleep", nextAt }, phaseCtx);
     },
   },
   abort: async (_task, rt, phaseCtx) => {

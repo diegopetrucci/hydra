@@ -11,10 +11,16 @@ public enum RoutineCopy {
 
     // MARK: Routine
 
-    /// "Paused", "Done", or the next run.
+    /// "Paused", "Done", or the next run. A routine Hydra paused because its runner
+    /// faulted says so, since nothing restarts it by itself.
     public static func stateLabel(for routine: Routine) -> String {
         if routine.done { return "Done" }
-        if !routine.active { return "Paused" }
+        if !routine.active {
+            if routine.pausedReason == "faulted" {
+                return "Paused — stopped after repeated failures; resume to retry"
+            }
+            return "Paused"
+        }
         guard let nextAt = routine.nextAt else { return "Not scheduled" }
         return "Next run \(format(nextAt))"
     }

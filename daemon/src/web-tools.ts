@@ -20,8 +20,7 @@ import type {
   ToolRegistration,
   ToolExecutionResult,
 } from "@earendil-works/pi-durable";
-import type { TSchema } from "@earendil-works/pi-ai";
-import type { Context } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 
 // Deep import processed by esbuild; ambient.d.ts provides the TypeScript type.
 import registerWebTools from "@diegopetrucci/pi-web-access/web-tools.ts";
@@ -41,7 +40,7 @@ interface CapturedToolResult {
 interface CapturedTool {
   name: string;
   description: string;
-  parameters: TSchema;
+  parameters: ToolRegistration["parameters"];
   prepareArguments?: ToolRegistration["prepareArguments"];
   execute: (
     toolCallId: string,
@@ -96,7 +95,7 @@ function buildExtension(options?: { fetch?: FetchLike }): {
         // onUpdate is omitted: the daemon has no live TUI; intermediate progress
         // is not streamed to protocol clients.
         const result = await t.execute(api.callId, args, signal, undefined);
-        // pi-web-access returns the pi-coding-agent shape (`content`); pi-durable 1.2.0 expects `output`.
+        // pi-web-access returns the pi-coding-agent shape (`content`); pi-durable expects `output`.
         return { output: result.content, details: result.details, isError: result.isError };
       },
     };

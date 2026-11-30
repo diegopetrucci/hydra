@@ -337,12 +337,13 @@ function discoveryTools(readHost: () => BotRosterHost | undefined): ToolRegistra
       const host = readHost();
       if (!host) return refusalText(DISCOVERY_UNAVAILABLE_TEXT);
 
-      const resolved = resolveRosterBot(host.bots(), rawArgs as { id?: unknown; name?: unknown });
+      const args = rawArgs as { id?: unknown; name?: unknown };
+      const resolved = resolveRosterBot(host.bots(), args);
       if (!resolved) return errorText("say which bot.");
       const { lookup, label } = resolved;
       if (lookup.kind === "ambiguous") {
         return errorText(
-          `several bots match "${String(rawArgs["name"]).trim()}": ${lookup.matches.map((candidate) => `${oneLine(candidate.name)} [id ${candidate.id}]`).join(", ")}. ` +
+          `several bots match "${String(args.name).trim()}": ${lookup.matches.map((candidate) => `${oneLine(candidate.name)} [id ${candidate.id}]`).join(", ")}. ` +
             "Call describe_bot with one of those ids.",
         );
       }

@@ -16,12 +16,14 @@ import { existsSync } from "node:fs";
 import { defineDoc, defineExtension, defineTask, defineTool } from "@earendil-works/pi-durable";
 import type {
   ConversationDocToken,
+  ConversationId,
   Extension,
   Harness,
   TaskId,
   ToolExecutionResult,
 } from "@earendil-works/pi-durable";
-import type { Context } from "@earendil-works/chord";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import { describeError } from "./describe-error.js";
 import { CI_REQUEST_PREFIX, HYDRA_MARKER_PREFIX } from "./markers.js";
 import { latestUserInputIsHuman, NOT_REQUESTED_TEXT } from "./user-input.js";
 
@@ -61,6 +63,7 @@ export const CiWatchDoc: ConversationDocToken<CiWatchDocValue> = defineDoc<CiWat
   scope: "conversation",
   history: "latest",
   fork: "current",
+  checkpointWhen: () => false,
   initial: () => ({ watches: {} }),
 });
 
@@ -314,6 +317,7 @@ interface CiWatchState {
  */
 type CiWatchCheckpoint =
   | (CiWatchState & { phase: "poll" })
+  | (CiWatchState & { phase: "wake" })
   | (CiWatchState & { phase: "send"; pending: { content: string; requestId: string } });
 
 // ─── Extension options ────────────────────────────────────────────────────────
@@ -330,6 +334,8 @@ export interface CiWatchOptions {
 export function createCiWatchExtension(options: CiWatchOptions = {}): {
   extension: Extension;
   setHarness: (h: Harness) => void;
+  /** Wire to the harness's `onReport`: clears the watch of a faulted CI task. */
+  onTaskFaulted: (task: { id: unknown; kind: string; conversationId: unknown }) => void;
 } {
   const pollMs = options.pollMs ?? 60_000;
   const runGh = options.runGh ?? defaultRunGh;
@@ -338,6 +344,45 @@ export function createCiWatchExtension(options: CiWatchOptions = {}): {
   function setHarness(h: Harness): void {
     harnessRef = h;
   }
+
+  /**
+   * A CI task pi-durable ended `faulted` (a throw, or the restart limit) never
+   * runs again and its abort handler does not run, so its watch entry would
+   * block watch_ci forever.  Clear it and log it; the bot can be asked to watch
+   * again.  Nothing restarts automatically.
+   */
+  async function clearFaultedWatches(convId: ConversationId, ctx: Context): Promise<void> {
+    const h = harnessRef;
+    if (!h) return;
+    const doc = await h.snapshot(CiWatchDoc, convId, ctx);
+    const faulted: string[] = [];
+    for (const id of Object.keys(doc?.watches ?? {})) {
+      const task = await h.getTask(Number(id) as TaskId<void>, ctx);
+      if (task?.state.status === "terminal" && task.state.outcome.status === "faulted") {
+        faulted.push(id);
+      }
+    }
+    if (faulted.length === 0) return;
+    await h.commit(async (tx) => {
+      const d = await tx.doc(CiWatchDoc, convId);
+      for (const id of faulted) delete (d.watches as Record<string, unknown>)[id];
+      return undefined;
+    }, ctx);
+    process.stderr.write(
+      `[hydra-daemon] ci-watch task ${faulted.join(",")} faulted; watch cleared, ask the bot to watch CI again\n`,
+    );
+  }
+
+  const onTaskFaulted = (task: { id: unknown; kind: string; conversationId: unknown }): void => {
+    if (task.kind !== "hydra.ciwatch") return;
+    clearFaultedWatches(task.conversationId as ConversationId, BACKGROUND_CONTEXT).catch(
+      (err: unknown) => {
+        process.stderr.write(
+          `[hydra-daemon] ci-watch fault cleanup failed (${describeError(err)})\n`,
+        );
+      },
+    );
+  };
 
   const CiWatchTask = defineTask<CiWatchInput, CiWatchCheckpoint, void>({
     name: "hydra.ciwatch",
@@ -354,9 +399,15 @@ export function createCiWatchExtension(options: CiWatchOptions = {}): {
     }),
 
     phases: {
+      // 'poll' keeps its pre-1.7 meaning as the entry point: wait for the stored
+      // absolute deadline (an overdue one wakes at once), then poll in 'wake'.
       poll: async (task, rt, ctx) => {
+        const { phase: _p, ...state } = task.state.checkpoint;
+        await rt.sleepUntil(state.nextAt, { ...state, phase: "wake" }, ctx);
+      },
+
+      wake: async (task, rt, ctx) => {
         const cp = task.state.checkpoint;
-        await rt.sleep(cp.nextAt, ctx);
 
         let content: string | undefined;
         let prsState = cp.prs;
@@ -518,6 +569,8 @@ export function createCiWatchExtension(options: CiWatchOptions = {}): {
         );
       }
 
+      await clearFaultedWatches(api.conversationId, ctx);
+
       const nowMs = Date.now();
       const result = await api.commit(async (tx) => {
         const doc = await tx.doc(CiWatchDoc, api.conversationId);
@@ -595,5 +648,5 @@ export function createCiWatchExtension(options: CiWatchOptions = {}): {
     tasks: [CiWatchTask],
   });
 
-  return { extension, setHarness };
+  return { extension, setHarness, onTaskFaulted };
 }

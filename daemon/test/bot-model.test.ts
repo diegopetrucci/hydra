@@ -5,7 +5,7 @@
  * reconciles stored bots onto it at startup.
  *
  * A bot's model is stored twice: in its record in BotsRegistryDoc and in its
- * conversation's `pi.agent` document (pi-durable 1.2.0 has no harness-wide
+ * conversation's `pi.agent` document (pi-durable has no harness-wide
  * default model). These tests cover both places, the move at start, and the
  * protocol surface around it: models.list and bots.create.
  *

@@ -28,7 +28,7 @@ import type {
   ToolExecutionResult,
   ToolRegistration,
 } from "@earendil-works/pi-durable";
-import type { Context } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 import { latestUserInputIsHuman } from "./user-input.js";
 import {
   ABOUT_YOU_FIELDS,

@@ -1,6 +1,6 @@
 import { UserEntry } from "@earendil-works/pi-durable";
 import type { EntryRecord, ToolExecutionApi } from "@earendil-works/pi-durable";
-import type { Context } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 import type { TextContent, UserMessage } from "@earendil-works/pi-ai";
 import { HYDRA_MARKER_PREFIX } from "./markers.js";
 

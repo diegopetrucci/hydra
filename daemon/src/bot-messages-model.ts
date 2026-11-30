@@ -693,6 +693,7 @@ export const ExchangesDoc: SessionDocToken<ExchangesDocValue> = defineDoc<Exchan
   kind: "hydra.bot-exchanges",
   version: 4,
   scope: "session",
+  checkpointWhen: () => false,
   initial: () => ({ exchanges: {}, archived: [], nextId: 1 }),
   migrate: migrateExchanges,
 });
@@ -828,7 +829,14 @@ export function cleanMessage(
  * expiry paths decide what that means; the submission alone does not say why.
  */
 export function wasPlaced(record: SubmissionRecord): boolean {
+  // A continue places no entry: only an input is ever placed in the transcript.
+  if (record.type !== "input") return false;
   return record.status === "placed" || record.status === "done" || record.entry !== undefined;
+}
+
+/** The record when it is an input, else undefined: a write or a continue is no exchange's delivery. */
+export function inputRecord(record: SubmissionRecord | undefined): SubmissionRecord | undefined {
+  return record?.type === "input" ? record : undefined;
 }
 
 /** The visible text of the entry that answered an input. */
@@ -864,6 +872,7 @@ export function deliveryOutcomeOf(
   record: SubmissionRecord,
   answer: string,
 ): DeliveryOutcome | undefined {
+  if (record.type !== "input") return undefined;
   switch (record.status) {
     case "queued":
     case "placed":

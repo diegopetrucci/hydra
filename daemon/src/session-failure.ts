@@ -1,24 +1,22 @@
 /**
  * session-failure.ts – reacts to a pi-durable Session failure.
  *
- * Since pi-durable 1.2.0 any Storage error closes the Session for good:
- * `harness.closed` settles with `{ reason: "failed", error }` and later calls
+ * Any Storage error closes the Session for good: `harness.closed` settles
+ * with `{ kind: "failed", error }` (pi-durable's `SessionEnd`) and later calls
  * reject with SessionFailed. The daemon cannot recover in-process, so it logs
  * one stderr line and exits with code 1; the app's reconnect restarts it.
  */
 
+import type { SessionEnd } from "@earendil-works/pi-durable";
 import { describeError } from "./describe-error.js";
 
-/** Minimal shape of `Harness.closed` (SessionEnd) the daemon needs. */
-export type SessionEndLike = { reason: "closed" } | { reason: "failed"; error: unknown };
-
 export function exitOnSessionFailure(
-  closed: Promise<SessionEndLike>,
+  closed: Promise<SessionEnd>,
   deps: { shutdown: (code: number, logLine: string) => void | Promise<void> },
 ): void {
   closed.then(
     (end) => {
-      if (end.reason !== "failed") return;
+      if (end.kind !== "failed") return;
       void deps.shutdown(
         1,
         `[hydra-daemon] Session failed: ${describeError(end.error)}. Exiting.\n`,

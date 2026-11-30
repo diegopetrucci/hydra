@@ -1,9 +1,6 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "ignorePatterns": [
-    "dist/**",
-    "tools/oxlint/anti-slop/**"
-  ],
+  "ignorePatterns": ["dist/**", "tools/oxlint/anti-slop/**"],
   "jsPlugins": [
     {
       "name": "anti-slop",
@@ -32,7 +29,7 @@
   },
   "overrides": [
     {
-      "files": ["test/bot-watcher.test.ts"],
+      "files": ["test/bot-watcher.test.ts", "test/watcher-frames.ts", "test/core-shutdown.test.ts"],
       "rules": {
         "anti-slop/no-chained-type-assertions": "off",
         "anti-slop/no-unknown-returns": "off"

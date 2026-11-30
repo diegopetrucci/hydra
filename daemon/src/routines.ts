@@ -12,7 +12,7 @@
  *
  * The runner (`hydra.routine`) is replay-safe, following ci-watch.ts rather
  * than the old schedules task:
- *   sleep    → wait for the checkpointed slot;
+ *   sleep    → commit sleepUntil the slot;  wake → decide run or missed;
  *   dispatch → admit the checkpointed payload, then record the submission.
  * The deciding step commits either a missed record or the immutable payload
  * (runId, requestId, the exact prompt text and scheduledAt) *before* anything is
@@ -86,22 +86,32 @@
  */
 
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { Context, Draft } from "@earendil-works/chord";
-import { defineExtension, defineTask } from "@earendil-works/pi-durable";
+import type { Context } from "@earendil-works/chord/context";
+import type { Draft } from "@earendil-works/chord/delta";
+import type { JsonValue } from "@earendil-works/chord/json";
+import { defineExtension } from "@earendil-works/pi-durable";
 import type {
   ConversationId,
-  EntryRecord,
   Extension,
   Harness,
   Submission,
   SubmissionId,
   SubmissionRecord,
   TaskId,
+  TaskRecord,
   Tx,
 } from "@earendil-works/pi-durable";
 import { describeError } from "./describe-error.js";
+import { defineRoutineTask } from "./routines-task.js";
+import {
+  applyOutcome,
+  dispatchStatus,
+  entryText,
+  findByRequestId,
+  outcomeOf,
+  wasPlaced,
+} from "./routines-outcome.js";
 import { routineTools } from "./routine-tools.js";
-import { NO_REPLY } from "./system-prompt.js";
 import { routinePrompt } from "./routines-prompt.js";
 import type { RoutinePromptInput } from "./routines-prompt.js";
 import {
@@ -120,13 +130,11 @@ import {
   ROUTINE_TASK_KIND,
   ROUTINE_REQUEST_PREFIX,
   QUEUED_SWEEP_INTERVAL_MS,
-  RUN_STATUS_ORDER,
   isRunFinal,
   RoutinesDoc,
   failure,
 } from "./routines-model.js";
 import type {
-  RoutineRunStatus,
   RoutineRunNowStatus,
   PendingCancellation,
   RoutineRunRecord,
@@ -134,7 +142,6 @@ import type {
   RoutineRecord,
   RoutinesDocValue,
   RoutineTaskInput,
-  RoutineCheckpoint,
   DispatchCheckpoint,
   RoutineRunningTask,
   RoutineTaskRuntime,
@@ -211,19 +218,6 @@ function fenceCancellation(routine: RoutineRecord, reason: string): PendingCance
 }
 
 /**
- * Whether pi-durable placed this input in the transcript.
- *
- * Placement is durable evidence: a `placed` or `done` record carries its entry,
- * and an `unanswered` input keeps the entry it was placed at.  An input
- * withdrawn while still queued (`Submission.abort`) settles `unanswered` with no
- * entry, so a settled record without one never reached the transcript and its
- * run can never happen.
- */
-function wasPlaced(record: SubmissionRecord): boolean {
-  return record.status === "placed" || record.status === "done" || record.entry !== undefined;
-}
-
-/**
  * Clear a run's outstanding reservation, recording it missed when `reason` says
  * so.  A no-op once another operation already cleared (or replaced) it.
  */
@@ -260,124 +254,6 @@ function advancePastMissedSlot(routine: RoutineRecord, now: number): PhaseNext {
   }
   routine.nextAt = next;
   return { status: "running", checkpoint: { phase: "sleep", nextAt: next } };
-}
-
-/**
- * The unanswered reasons copied into a run record, verbatim.
- *
- * pi-durable's own vocabulary (`genRun` in `harness/generation.js`, `endRun` in
- * `harness/live.js`); anything else becomes `error`.  The record's `detail` —
- * the provider's error text — is deliberately dropped: a run record must never
- * carry upstream text, URLs or tokens.
- */
-const FAILED_REASONS: ReadonlySet<string> = new Set([
-  "aborted",
-  "model_error",
-  "no_model",
-  "reset",
-  "faulted",
-  "stale",
-]);
-
-function failedReason(reason: string): string {
-  return FAILED_REASONS.has(reason) ? reason : "error";
-}
-
-/** The visible text of the entry that answered a run. */
-function entryText(entry: EntryRecord | undefined): string {
-  const message = entry?.model?.[0];
-  if (message === undefined || message.role !== "assistant") return "";
-  const blocks: string[] = [];
-  for (const block of message.content) {
-    if (block.type === "text") blocks.push(block.text);
-  }
-  return blocks.join("");
-}
-
-/** What one durable submission says about a run, before it is applied. */
-type RunOutcome = {
-  status: RoutineRunStatus;
-  reason: string;
-  /** Set when this submission is the first evidence the run started. */
-  startedAt?: number;
-  /** Set when this submission settles the run. */
-  finishedAt?: number;
-};
-
-/**
- * Read one submission record as a run outcome, or undefined to leave the run
- * alone.
- *
- * The run's answer is the entry pi-durable settled the input with — never the
- * last message event, and never `turn_end` timing, which cannot tell a routine's
- * turn from a person's.  A run is `quiet` when the bot posted nothing visible at
- * the end of it: the final answer is exactly NO_REPLY, or it has no visible text
- * at all (e.g. a terminating tool round, which pi-durable settles with its
- * tool-call assistant entry as the answer).  That is what the user is left with
- * in the chat, so `replied` would mislead.  It is deliberately about the *final*
- * answer only: a run that narrates its tool use and then answers NO_REPLY is
- * quiet, because the sentinel is what leaves the user nothing to read — the app
- * suppresses it.
- *
- * An `unanswered` input that was never placed never reached the chat, so it is
- * not this function's to judge: the missed-run paths record those runs missed, with
- * the reason that withdrawal knows (`paused`, `queued_expired`, ...).
- */
-function outcomeOf(record: SubmissionRecord, answer: string, now: number): RunOutcome | undefined {
-  switch (record.status) {
-    case "queued":
-      return { status: "queued", reason: "" };
-    case "placed":
-      return { status: "running", reason: "", startedAt: now };
-    case "done": {
-      const text = answer.trim();
-      return {
-        status: text === "" || text === NO_REPLY ? "quiet" : "replied",
-        reason: "",
-        finishedAt: now,
-      };
-    }
-    case "unanswered":
-      if (!wasPlaced(record)) return undefined;
-      return { status: "failed", reason: failedReason(record.reason), finishedAt: now };
-  }
-}
-
-/**
- * Move a run forward to `outcome`, returning whether it changed.
- *
- * Forward only: a repeated event, a late sweep and a restart's reconciliation
- * can all reach the same run, and none of them may reopen a run another path
- * already finalised or move it back to queued.
- */
-function applyOutcome(run: RoutineRunRecord, outcome: RunOutcome): boolean {
-  if (RUN_STATUS_ORDER[outcome.status] <= RUN_STATUS_ORDER[run.status]) return false;
-  run.status = outcome.status;
-  run.reason = outcome.reason;
-  if (outcome.startedAt !== undefined && run.startedAt === 0) run.startedAt = outcome.startedAt;
-  if (outcome.finishedAt !== undefined) run.finishedAt = outcome.finishedAt;
-  return true;
-}
-
-/** The routine and run a durable request id belongs to, if either still exists. */
-function findByRequestId(
-  routines: Record<string, RoutineRecord>,
-  requestId: string,
-): { routine: RoutineRecord; run: RoutineRunRecord } | undefined {
-  for (const routine of Object.values(routines)) {
-    const run = routine.runs.find((candidate) => candidate.requestId === requestId);
-    if (run !== undefined) return { routine, run };
-  }
-  return undefined;
-}
-
-/** Report a pi-durable submission status in the vocabulary Run Now speaks. */
-function dispatchStatus(record: SubmissionRecord): RoutineRunNowStatus {
-  if (record.status === "queued") return "queued";
-  if (record.status === "placed") return "running";
-  // A settled input that reached the transcript ran, even if the model failed.
-  if (record.status === "done" || wasPlaced(record)) return "done";
-  return "missed";
 }
 
 /**
@@ -636,9 +512,22 @@ export class RoutineService {
    * queue: fence, stop the old runner, withdraw what the fence recorded, clear
    * the intent.
    */
-  async pause(convId: ConversationId, routineId: string): Promise<RoutineResult<RoutineRecord>> {
+  async pause(
+    convId: ConversationId,
+    routineId: string,
+    faulted?: number,
+  ): Promise<RoutineResult<RoutineRecord>> {
+    return this.#serial(convId, () => this.#pauseLocked(convId, routineId, faulted));
+  }
+
+  /** `pause` on the bot's queue already; callers must hold the lifecycle slot. */
+  async #pauseLocked(
+    convId: ConversationId,
+    routineId: string,
+    faulted?: number,
+  ): Promise<RoutineResult<RoutineRecord>> {
     const now = this.#now();
-    return this.#serial(convId, async () => {
+    {
       const fence = await this.#commit(convId, (_tx, doc): CancellingFence => {
         const routine = doc.routines[routineId];
         if (!routine || routine.deleting) return { kind: "missing" };
@@ -651,12 +540,19 @@ export class RoutineService {
           return { kind: "unchanged", record: clone(routine) };
         }
 
+        // A fault pause applies only to the runner that faulted.
+        if (faulted !== undefined && routine.taskId !== faulted) {
+          return { kind: "unchanged", record: clone(routine) };
+        }
+
         const taskId = routine.taskId;
         routine.active = false;
         routine.nextAt = 0;
         routine.taskId = 0;
         routine.revision += 1;
         routine.updatedAt = now;
+        if (faulted !== undefined) routine.pausedReason = "faulted";
+        else delete routine.pausedReason;
         return { kind: "changed", taskId, cancellation: fenceCancellation(routine, "paused") };
       });
 
@@ -665,18 +561,56 @@ export class RoutineService {
       }
       if (fence.kind !== "changed") return { ok: true, value: fence.record };
       return this.#finishCancellation(convId, routineId, fence.taskId, fence.cancellation);
-    });
+    }
+  }
+
+  /** Whether a runner's task ended `faulted` (a throw or the restart limit). */
+  async #runnerFaulted(taskId: number): Promise<boolean> {
+    const task = await this.#harness!.getTask(taskId as TaskId<unknown>, BACKGROUND_CONTEXT);
+    return task?.state.status === "terminal" && task.state.outcome.status === "faulted";
+  }
+
+  /** Whether the routine's current runner ended `faulted`, read inside the transaction. */
+  async #txRunnerFaulted(
+    tx: { task(id: TaskId): Promise<TaskRecord<JsonValue, JsonValue, JsonValue> | undefined> },
+    routine: RoutineRecord,
+  ): Promise<boolean> {
+    if (!routine.active || routine.taskId === 0) return false;
+    const task = await tx.task(routine.taskId as TaskId);
+    return task?.state.status === "terminal" && task.state.outcome.status === "faulted";
   }
 
   /** Start a new runner at the next future slot.  A done one-off cannot resume. */
   async resume(convId: ConversationId, routineId: string): Promise<RoutineResult<RoutineRecord>> {
     const now = this.#now();
     return this.#serial(convId, async () => {
+      // A faulted-but-unpaused runner is paused first (cancelling whatever it
+      // left outstanding, as any pause does); then Resume starts the replacement.
+      for (let attempt = 0; ; attempt += 1) {
+        const outcome = await this.#resumeLocked(convId, routineId, now);
+        if (outcome.kind === "result") return outcome.result;
+        const paused = await this.#pauseLocked(convId, routineId, outcome.faultedTaskId);
+        if (!paused.ok) return paused;
+        if (attempt > 0) return failure("invalid", `Routine '${routineId}' could not be resumed.`);
+      }
+    });
+  }
+
+  /** One Resume attempt, on the bot's queue; reports a faulted runner it must pause first. */
+  async #resumeLocked(
+    convId: ConversationId,
+    routineId: string,
+    now: number,
+  ): Promise<
+    | { kind: "result"; result: RoutineResult<RoutineRecord> }
+    | { kind: "pause"; faultedTaskId: number }
+  > {
+    {
       let record: RoutineRecord | undefined;
+      let faultedTaskId: number | undefined;
       let missing = false;
       let finished = false;
       let expired = false;
-
       await this.#commit(convId, async (tx, doc) => {
         const routine = doc.routines[routineId];
         if (!routine || routine.deleting) {
@@ -687,8 +621,17 @@ export class RoutineService {
           finished = true;
           return;
         }
+        // A pause whose withdrawal failed left its cancellation recorded: finish it
+        // (the pause path does) before any replacement runner is created.
+        if (!routine.active && routine.cancelling) {
+          faultedTaskId = 0;
+          return;
+        }
+        // A faulted runner that is not yet paused does not count as running:
+        // Resume replaces it.
         if (routine.active && routine.taskId !== 0) {
-          record = clone(routine);
+          if (await this.#txRunnerFaulted(tx, routine)) faultedTaskId = routine.taskId;
+          else record = clone(routine);
           return;
         }
 
@@ -701,11 +644,13 @@ export class RoutineService {
           routine.active = false;
           routine.nextAt = 0;
           routine.taskId = 0;
+          delete routine.pausedReason;
           record = clone(routine);
           expired = true;
           return;
         }
         routine.active = true;
+        delete routine.pausedReason;
         routine.nextAt = firstAt;
         const taskId = await tx.createTask(
           this.runner,
@@ -716,16 +661,21 @@ export class RoutineService {
         record = clone(routine);
       });
 
-      if (missing) return failure("not_found", `Routine '${routineId}' not found.`);
+      if (faultedTaskId !== undefined) return { kind: "pause", faultedTaskId };
+      const done = (result: RoutineResult<RoutineRecord>) => ({ kind: "result" as const, result });
+      if (missing) return done(failure("not_found", `Routine '${routineId}' not found.`));
       if (expired) {
-        return failure(
-          "done",
-          `Routine '${routineId}' passed its time while paused, so it will not run and stays done.`,
+        return done(
+          failure(
+            "done",
+            `Routine '${routineId}' passed its time while paused, so it will not run and stays done.`,
+          ),
         );
       }
-      if (finished) return failure("done", `Routine '${routineId}' is done and cannot resume.`);
-      return { ok: true, value: record! };
-    });
+      if (finished)
+        return done(failure("done", `Routine '${routineId}' is done and cannot resume.`));
+      return done({ ok: true, value: record! });
+    }
   }
 
   // ── Update ────────────────────────────────────────────────────────────────
@@ -805,11 +755,18 @@ export class RoutineService {
         if (reruled && rule !== undefined) routine.rule = rule;
 
         const taskId = routine.taskId;
+        const faulted = await this.#txRunnerFaulted(tx, routine);
         routine.revision += 1;
         routine.updatedAt = now;
         routine.taskId = 0;
 
-        if (routine.active) {
+        if (faulted) {
+          // The old runner faulted: the edit lands, but only an explicit Resume
+          // restarts the routine.
+          routine.active = false;
+          routine.nextAt = 0;
+          routine.pausedReason = "faulted";
+        } else if (routine.active) {
           // A rename keeps the next slot, even an overdue one the old runner never
           // decided (the new runner's wake judges it); a slot the old runner
           // already recorded a run for, or a new rule, replans from now.
@@ -1062,6 +1019,7 @@ export class RoutineService {
    * anything can run.
    */
   async recover(convId: ConversationId): Promise<void> {
+    await this.#pauseFaultedRunners(convId);
     await this.#abortStaleRunners(convId);
     await this.#completeCancellations(convId);
     await this.#settleAbandonedRuns(convId);
@@ -1206,6 +1164,8 @@ export class RoutineService {
    */
   async noteSubmission(convId: ConversationId, record: SubmissionRecord): Promise<void> {
     const requestId = record.requestId;
+    // A placed or done continue is never the placement or settlement of a run's input.
+    if (record.type !== "input") return;
     if (requestId === undefined || !requestId.startsWith(ROUTINE_REQUEST_PREFIX)) return;
     await this.#recordSubmission(convId, record);
   }
@@ -1233,7 +1193,10 @@ export class RoutineService {
       }
 
       const checkpoint = task.state.checkpoint;
-      const scheduledAt = checkpoint.phase === "sleep" ? checkpoint.nextAt : routine.nextAt;
+      const scheduledAt =
+        checkpoint.phase === "sleep" || checkpoint.phase === "wake"
+          ? checkpoint.nextAt
+          : routine.nextAt;
       const decision = decideWake(routine.rule, scheduledAt, now, this.#graceMs);
       const occupied = await this.#occupied(tx, convId, routine);
 
@@ -1557,10 +1520,10 @@ export class RoutineService {
     convId: ConversationId,
     requestId: string,
   ): Promise<SubmissionRecord | undefined> {
-    return this.#harness!.commit(
-      async (tx) => tx.submissionByRequest(convId, requestId),
-      BACKGROUND_CONTEXT,
-    );
+    return this.#harness!.commit(async (tx) => {
+      const record = await tx.submissionByRequest(convId, requestId);
+      return record?.type === "input" ? record : undefined;
+    }, BACKGROUND_CONTEXT);
   }
 
   /**
@@ -1575,7 +1538,8 @@ export class RoutineService {
   async #occupied(tx: Tx, convId: ConversationId, routine: RoutineRecord): Promise<boolean> {
     const outstanding = outstandingOf(routine);
     if (!outstanding) return false;
-    const submission = await tx.submissionByRequest(convId, outstanding.requestId);
+    const found = await tx.submissionByRequest(convId, outstanding.requestId);
+    const submission = found?.type === "input" ? found : undefined;
     if (submission === undefined) return true;
     if (submission.status === "queued") return true;
     settleOutstanding(
@@ -1851,6 +1815,34 @@ export class RoutineService {
   }
 
   /**
+   * Pause routines whose runner ended `faulted` (a throw or the restart limit),
+   * with a visible reason.  Nothing restarts them.  Run at startup and from
+   * `onTaskFaulted`.
+   */
+  async #pauseFaultedRunners(convId: ConversationId): Promise<void> {
+    // On the lifecycle queue, so a concurrent Resume or Edit is ordered with it.
+    await this.#serial(convId, async () => {
+      const doc = await this.#harness!.snapshot(RoutinesDoc, convId, BACKGROUND_CONTEXT);
+      for (const routine of Object.values(doc?.routines ?? {})) {
+        if (!routine.active || routine.taskId === 0) continue;
+        if (!(await this.#runnerFaulted(routine.taskId))) continue;
+        process.stderr.write(`[hydra-daemon] routine ${routine.id} runner faulted; pausing it\n`);
+        await this.#pauseLocked(convId, routine.id, routine.taskId);
+      }
+    });
+  }
+
+  /** From the harness's report callback: fire-and-forget, failures are logged. */
+  onTaskFaulted(task: { kind: string; conversationId: unknown }): void {
+    if (task.kind !== ROUTINE_TASK_KIND || !this.#harness) return;
+    this.#pauseFaultedRunners(task.conversationId as ConversationId).catch((error: unknown) => {
+      process.stderr.write(
+        `[hydra-daemon] routine fault handling failed (${describeError(error)})\n`,
+      );
+    });
+  }
+
+  /**
    * Abort every non-terminal runner that is not some routine's current task.
    *
    * Startup only, before `Harness.resume()`: a mutation fences the routine and
@@ -1927,41 +1919,6 @@ export class RoutineService {
       );
     }
   }
-}
-
-// ─── Task definition ─────────────────────────────────────────────────────────
-
-/**
- * The runner.  Defined per service instance so each harness's phases close over
- * its own service (tests create several in one process).
- */
-function defineRoutineTask(service: RoutineService) {
-  return defineTask<RoutineTaskInput, RoutineCheckpoint, void>({
-    name: ROUTINE_TASK_KIND,
-    version: 1,
-
-    initial: (input): RoutineCheckpoint => ({ phase: "sleep", nextAt: input.firstAt }),
-
-    phases: {
-      sleep: async (task, rt, ctx) => {
-        const checkpoint = task.state.checkpoint;
-        if (checkpoint.phase !== "sleep") {
-          throw new Error(
-            `${ROUTINE_TASK_KIND}: sleep phase with a ${checkpoint.phase} checkpoint`,
-          );
-        }
-        await rt.sleep(checkpoint.nextAt, ctx);
-        await service.wake(task, rt, ctx);
-      },
-      dispatch: async (task, rt, ctx) => {
-        await service.dispatch(task, rt, ctx);
-      },
-    },
-
-    abort: async (task, rt, ctx) => {
-      await service.handleAbort(task, rt, ctx);
-    },
-  });
 }
 
 // ─── Extension factory ───────────────────────────────────────────────────────
