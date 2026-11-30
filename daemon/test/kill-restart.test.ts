@@ -237,7 +237,8 @@ describe("a process killed and reopened", () => {
 
   async function settles(r: Reopened, convId: ConversationId): Promise<void> {
     await waitFor(async () => (await runs(r, convId)).some((x) => x.endsWith(":replied")));
-    await new Promise<void>((res) => setTimeout(res, 500));
+    // The reply is announced by the watcher, not by the reconcile that polled the run.
+    await waitFor(async () => completions(r, convId).length > 0);
   }
 
   for (const mode of ["dispatch", "generation"] as const) {

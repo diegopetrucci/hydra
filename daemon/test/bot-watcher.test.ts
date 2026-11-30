@@ -223,6 +223,44 @@ describe("bot.error background marker", () => {
     expect(activities(emitted)).toEqual(["thinking", "idle", "thinking"]);
   });
 
+  it("keeps one bubble when a retry's persisted failed attempt is recovered during an overflow", async () => {
+    const failed = assistantEntry(10, "First try", { stopReason: "error" });
+    const { watcher, emitted } = makeWatcher({
+      harness: {
+        conversation: async () => ({ entries: async () => ({ items: [failed] }) }),
+        submission: async () => undefined,
+      },
+    });
+    await watcher.seedFrame(frame());
+    await watcher.view(frame({ run: { inputs: [1] }, partial: "First try" }));
+    // Frames were dropped: the recovery reads the failed attempt's entry while the
+    // same run still streams its retry.
+    await watcher.lost(
+      frame({
+        run: { inputs: [1] },
+        partial: "First try",
+        entries: [assistantEntry(10, "First try", { stopReason: "error" })],
+      }),
+    );
+    await watcher.view(frame({ run: { inputs: [1] }, partial: "First try, then more" }));
+    await watcher.view(
+      frame({
+        run: { inputs: [1] },
+        entries: [
+          assistantEntry(10, "First try", { stopReason: "error" }),
+          assistantEntry(11, "First try, then more"),
+        ],
+      }),
+    );
+
+    const started = emitted.filter((e) => e.event === "message.started");
+    expect(started).toHaveLength(1);
+    const done = completed(emitted);
+    expect(done).toHaveLength(1);
+    expect(done[0]?.messageId).toBe((started[0] as { messageId: string }).messageId);
+    expect(done[0]?.message.text).toBe("First try, then more");
+  });
+
   it("closes the bubble with an idle when a retry ends in whitespace, before the successor", async () => {
     const { watcher, emitted } = makeWatcher();
     await watcher.seedFrame(frame());
@@ -586,10 +624,12 @@ describe("replies", () => {
     const run = { inputs: [1] };
     const entry = assistantEntry(10, "Kept");
     // Observed back to back, so the second replaces the first in the queue.
-    watcher.observe(frame({ run, entries: [entry] }), [entry]);
+    watcher.observe(frame({ run, entries: [entry], partial: "now" }), [entry]);
     watcher.observe(frame({ run, entries: [entry], partial: "next" }));
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await watcher.drained();
 
+    // One coalesced view carried the entry; a separate pass per view would apply two.
+    expect(watcher.appliedViews).toHaveLength(1);
     expect(completed(emitted).map((e) => e.message.id)).toEqual(["10"]);
   });
 
@@ -812,6 +852,52 @@ describe("dropped frames", () => {
     expect(activities(emitted).filter((activity) => activity === "idle")).toHaveLength(1);
   });
 
+  it("keeps a passive write's assistant entry unowned inside a run's range", async () => {
+    // Input 1 was placed at entry 101; a queued write landed at a post-tool boundary
+    // as entry 110, between the run's narration (115) and its start.
+    const stored = [
+      assistantEntry(110, "Passive note"),
+      assistantEntry(115, "Narration"),
+      assistantEntry(120, "Answer"),
+    ];
+    const { watcher, emitted } = makeWatcher({
+      harness: {
+        conversation: async () => ({ entries: async () => ({ items: stored }) }),
+        submission: async () => undefined,
+      },
+    });
+    await watcher.seedFrame(frame());
+    await watcher.commit(
+      commitOf({
+        submissions: [
+          placedRecord(1, HUMAN_REQUEST_ID),
+          {
+            id: 7,
+            conversationId: CONV_ID,
+            type: "write",
+            status: "done",
+            entry: 110,
+          } as unknown as ReturnType<typeof placedRecord>,
+          {
+            id: 1,
+            conversationId: CONV_ID,
+            requestId: HUMAN_REQUEST_ID,
+            type: "input",
+            status: "done",
+            entry: 101,
+            answer: 120,
+          } as unknown as ReturnType<typeof placedRecord>,
+        ],
+      }),
+    );
+    await watcher.view(frame({ run: { inputs: [1] } }));
+    await watcher.lost(frame({ entries: stored }));
+
+    const done = completed(emitted);
+    expect(done.map((e) => e.message.id)).toEqual(["110", "115", "120"]);
+    expect(done.map((e) => e.origin)).toEqual([undefined, "person", "person"]);
+  });
+
   it("reuses the stream when its completion is the first of the pass", async () => {
     const stored = [assistantEntry(110, "Hello"), assistantEntry(120, "From a bot")];
     const { watcher, emitted, streamingId } = await streamingOver(
@@ -934,5 +1020,18 @@ describe("submission evidence", () => {
       await watcher.commit(commitOf({ submissions: [placedRecord(i, `r${i}`)] }));
     }
     expect(openIds(watcher).size).toBeLessThanOrEqual(256);
+  });
+
+  it("bounds the remembered input entries, evicting the oldest submission first", async () => {
+    const { watcher } = makeWatcher();
+    await watcher.seedFrame(frame());
+    for (let i = 1; i <= 300; i++) {
+      await watcher.commit(commitOf({ submissions: [placedRecord(i, `r${i}`)] }));
+    }
+    const entries = (watcher as unknown as { inputEntries: Map<number, number> }).inputEntries;
+    expect(entries.size).toBe(256);
+    expect(entries.has(44)).toBe(false);
+    expect(entries.has(45)).toBe(true);
+    expect(entries.has(300)).toBe(true);
   });
 });

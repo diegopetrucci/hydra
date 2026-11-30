@@ -23,11 +23,14 @@ import {
 } from "@earendil-works/pi-durable";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import type { FauxProviderHandle, FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import type { TranscriptContext } from "@earendil-works/pi-ai";
 import { DaemonCore } from "../src/daemon-core.js";
 import { createBotDiscoveryExtension } from "../src/bot-discovery.js";
 import { createBotMessagingExtension } from "../src/bot-messages.js";
-import { SLOW_FAUX_TOKENS_PER_SECOND, TEST_BOT_MODEL, createTestModels } from "../src/models.js";
+import { TEST_BOT_MODEL, createTestModels } from "../src/models.js";
+import { BOT_REPLY_REQUEST_PREFIX } from "../src/markers.js";
 import { NO_REPLY, hydraExtension } from "../src/system-prompt.js";
 import type {
   BotErrorEvent,
@@ -150,6 +153,7 @@ function resultOf<T>(response: { type: string; result?: unknown }): T {
 
 interface Rig {
   harness: Harness;
+  storage: MemoryStorage;
   core: DaemonCore;
   events: ProtocolEvent[];
   faux: FauxProviderHandle;
@@ -163,11 +167,40 @@ interface Rig {
 }
 
 async function makeRig(
-  options: { slow?: boolean; intro?: boolean; noRetry?: boolean } = {},
+  options: { holdAfterFirstDelta?: Gate; intro?: boolean; noRetry?: boolean } = {},
 ): Promise<Rig> {
-  const { models, faux } = await createTestModels(undefined, {
-    tokensPerSecond: options.slow ? SLOW_FAUX_TOKENS_PER_SECOND : undefined,
-  });
+  const { models, faux } = await createTestModels();
+  const held = options.holdAfterFirstDelta;
+  if (held) {
+    // Pass the faux stream through, but stop it after its first text delta until the
+    // gate opens: the reply is then provably in flight, not just slow.
+    const hold =
+      <A extends unknown[]>(
+        inner: (...args: A) => ReturnType<typeof faux.provider.stream>,
+      ): ((...args: A) => ReturnType<typeof faux.provider.stream>) =>
+      (...args) => {
+        const source = inner(...args);
+        const out = createAssistantMessageEventStream();
+        void (async () => {
+          let paused = false;
+          for await (const event of source) {
+            out.push(event);
+            if (!paused && event.type === "text_delta") {
+              paused = true;
+              await held.promise;
+            }
+          }
+          out.end();
+        })();
+        return out;
+      };
+    const base = faux.provider;
+    models.setProvider({
+      ...base,
+      stream: hold(base.stream.bind(base)),
+      streamSimple: hold(base.streamSimple.bind(base)),
+    });
+  }
   const hold = makeGate();
   const registry = createRegistry();
   registry.install(hydraExtension);
@@ -197,8 +230,9 @@ async function makeRig(
       ],
     }),
   );
+  const storage = new MemoryStorage();
   const harness = await Harness.open(
-    new MemoryStorage(),
+    storage,
     {
       models,
       registry,
@@ -245,6 +279,7 @@ async function makeRig(
   let seq = 0;
   return {
     harness,
+    storage,
     core,
     events,
     faux,
@@ -364,15 +399,27 @@ describe("a reply", () => {
   });
 
   it("slow and streamed: a started message, deltas that add up to it, then completed", async () => {
-    const rig = await makeRig({ slow: true });
+    const release = makeGate();
+    const rig = await makeRig({ holdAfterFirstDelta: release });
     install(rig.faux, { turn: () => ({ text: "Hello, this is a normal reply!" }) });
     const botId = await rig.createBot("Slow");
 
     await rig.send(botId, "hi");
+    // The model stream is held after its first delta: a partial is seen, and nothing
+    // can have completed, before the test lets the reply finish.
+    await waitFor(() => rig.events.some((e) => e.event === "message.delta" && e.botId === botId));
+    expect(completedOf(rig.events, botId)).toHaveLength(0);
+    const partial = rig.events.find(
+      (e): e is MessageDeltaEvent => e.event === "message.delta" && e.botId === botId,
+    );
+    expect(partial).toBeDefined();
+    release.release();
     await waitFor(() => completedOf(rig.events, botId).length > 0);
 
     const [completed, ...rest] = await expectCompletedMatchesHistory(rig, rig.events, botId);
     expect(rest).toHaveLength(0);
+    // The partial belongs to the message that completed.
+    expect(partial!.messageId).toBe(completed!.messageId);
     const stream = streamed(rig.events, botId, completed!.messageId);
     expect(stream.started).toHaveLength(1);
     expect(stream.text).toBe(completed!.message.text);
@@ -665,10 +712,14 @@ describe("bot-to-bot messaging", () => {
 
   it("a silent recipient: nothing from Bob is announced and Alice is told there is no reply", async () => {
     const rig = await makeRig();
+    const noticeGate = makeGate();
+    const noticeStarted = { value: false };
     install(rig.faux, {
       turn: (text) => {
         if (text.startsWith("[Hydra message from Alice]")) return { text: NO_REPLY };
-        if (text.startsWith("[Hydra no reply from Bob]")) return { text: NO_REPLY };
+        if (text.startsWith("[Hydra no reply from Bob]")) {
+          return { text: NO_REPLY, started: noticeStarted, wait: noticeGate };
+        }
         return { calls: [ASK] };
       },
       afterTools: () => ({ text: "Asked Bob." }),
@@ -680,8 +731,28 @@ describe("bot-to-bot messaging", () => {
     await waitFor(async () =>
       (await rig.history(alice)).some((m) => m.role === "bot" && m.botMessage.kind === "status"),
     );
-    await untilIdle(rig.events, alice);
-    await sleep(300);
+    // Alice's notice turn is the scripted model call; hold it, release it, then wait
+    // for that turn's own submission to settle and for the watcher's idle after it.
+    await waitFor(() => noticeStarted.value);
+    const mark = rig.events.length;
+    noticeGate.release();
+    await waitFor(async () => {
+      const page = await rig.storage.scanSubmissions(
+        { conversationId: Number(alice) as ConversationId },
+        100,
+        undefined,
+        ctx,
+      );
+      const notices = page.items.filter((item) =>
+        item.requestId?.startsWith(BOT_REPLY_REQUEST_PREFIX),
+      );
+      return notices.length > 0 && notices.every((item) => item.status === "done");
+    });
+    await waitFor(() =>
+      rig.events
+        .slice(mark)
+        .some((e) => e.event === "bot.activity" && isActivity(e, alice, "idle")),
+    );
 
     // Bob never spoke: no message events, no assistant history, no failure.
     expect(

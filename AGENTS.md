@@ -66,7 +66,8 @@ npm run format:check
 
 # Build the bundled daemon binary
 npm run build
-# → dist/daemon.mjs plus the required sibling daemon.js implementation
+# → dist/daemon.mjs plus the required sibling daemon-impl.mjs implementation
+# Portable layout: dist/ with the runtime node_modules next to it (externals are not bundled).
 
 # Run the daemon (reads JSON-lines on stdin, writes JSON-lines on stdout)
 # Data dir defaults to ~/Library/Application Support/Hydra/

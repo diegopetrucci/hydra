@@ -584,7 +584,30 @@ export class RoutineService {
   async resume(convId: ConversationId, routineId: string): Promise<RoutineResult<RoutineRecord>> {
     const now = this.#now();
     return this.#serial(convId, async () => {
+      // A faulted-but-unpaused runner is paused first (cancelling whatever it
+      // left outstanding, as any pause does); then Resume starts the replacement.
+      for (let attempt = 0; ; attempt += 1) {
+        const outcome = await this.#resumeLocked(convId, routineId, now);
+        if (outcome.kind === "result") return outcome.result;
+        const paused = await this.#pauseLocked(convId, routineId, outcome.faultedTaskId);
+        if (!paused.ok) return paused;
+        if (attempt > 0) return failure("invalid", `Routine '${routineId}' could not be resumed.`);
+      }
+    });
+  }
+
+  /** One Resume attempt, on the bot's queue; reports a faulted runner it must pause first. */
+  async #resumeLocked(
+    convId: ConversationId,
+    routineId: string,
+    now: number,
+  ): Promise<
+    | { kind: "result"; result: RoutineResult<RoutineRecord> }
+    | { kind: "pause"; faultedTaskId: number }
+  > {
+    {
       let record: RoutineRecord | undefined;
+      let faultedTaskId: number | undefined;
       let missing = false;
       let finished = false;
       let expired = false;
@@ -598,10 +621,17 @@ export class RoutineService {
           finished = true;
           return;
         }
+        // A pause whose withdrawal failed left its cancellation recorded: finish it
+        // (the pause path does) before any replacement runner is created.
+        if (!routine.active && routine.cancelling) {
+          faultedTaskId = 0;
+          return;
+        }
         // A faulted runner that is not yet paused does not count as running:
         // Resume replaces it.
-        if (routine.active && routine.taskId !== 0 && !(await this.#txRunnerFaulted(tx, routine))) {
-          record = clone(routine);
+        if (routine.active && routine.taskId !== 0) {
+          if (await this.#txRunnerFaulted(tx, routine)) faultedTaskId = routine.taskId;
+          else record = clone(routine);
           return;
         }
 
@@ -631,16 +661,21 @@ export class RoutineService {
         record = clone(routine);
       });
 
-      if (missing) return failure("not_found", `Routine '${routineId}' not found.`);
+      if (faultedTaskId !== undefined) return { kind: "pause", faultedTaskId };
+      const done = (result: RoutineResult<RoutineRecord>) => ({ kind: "result" as const, result });
+      if (missing) return done(failure("not_found", `Routine '${routineId}' not found.`));
       if (expired) {
-        return failure(
-          "done",
-          `Routine '${routineId}' passed its time while paused, so it will not run and stays done.`,
+        return done(
+          failure(
+            "done",
+            `Routine '${routineId}' passed its time while paused, so it will not run and stays done.`,
+          ),
         );
       }
-      if (finished) return failure("done", `Routine '${routineId}' is done and cannot resume.`);
-      return { ok: true, value: record! };
-    });
+      if (finished)
+        return done(failure("done", `Routine '${routineId}' is done and cannot resume.`));
+      return done({ ok: true, value: record! });
+    }
   }
 
   // ── Update ────────────────────────────────────────────────────────────────

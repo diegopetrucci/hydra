@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mkdtemp, copyFile, rm, access } from "node:fs/promises";
+import { mkdtemp, cp, symlink, copyFile, rm, access } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -100,6 +100,37 @@ describe("Node security runtime requirement", () => {
           timeout: 10000,
         },
       );
+      expect(result.error).toBeUndefined();
+      expect(result.status, result.stderr).toBe(0);
+      const responses = result.stdout
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      expect(responses).toContainEqual(expect.objectContaining({ id: "hello", type: "result" }));
+      expect(responses).toContainEqual(
+        expect.objectContaining({ id: "bots", type: "result", result: expect.any(Array) }),
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("runs from a copied dist/ with node_modules beside it and no package.json", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "hydra-runtime-copy-"));
+    try {
+      await cp(fileURLToPath(new URL("../dist", import.meta.url)), join(dir, "dist"), {
+        recursive: true,
+      });
+      await symlink(
+        fileURLToPath(new URL("../node_modules", import.meta.url)),
+        join(dir, "node_modules"),
+      );
+      const result = spawnSync(process.execPath, [join(dir, "dist", "daemon.mjs")], {
+        env: { ...process.env, HYDRA_DATA_DIR: join(dir, "data") },
+        input: '{"id":"hello","type":"hello"}\n{"id":"bots","type":"bots.list"}\n',
+        encoding: "utf8",
+        timeout: 10000,
+      });
       expect(result.error).toBeUndefined();
       expect(result.status, result.stderr).toBe(0);
       const responses = result.stdout

@@ -384,7 +384,18 @@ export class BotWatcher {
   /** Answer entry → the first input (lowest submission id) it settled. */
   /** Completions emitted so far: a recovery pass compares it to know whether one came first. */
   private completions = 0;
-  private readonly answers = new Map<number, { id: number; requestId: string | undefined }>();
+  private readonly answers = new Map<
+    number,
+    { id: number; requestId: string | undefined; inputEntry: number }
+  >();
+  /** Transcript entry of the inputs seen placed or settled, by submission id. Bounded. */
+  private readonly inputEntries = new Map<number, number>();
+  /**
+   * Transcript entries that passive writes appended.  pi-durable applies a queued write
+   * at a post-tool boundary, inside a run's id range, so such an entry is never proof of
+   * that run's ownership.  Bounded.
+   */
+  private readonly passiveEntries = new Set<number>();
 
   constructor(
     private readonly harness: Harness,
@@ -664,9 +675,31 @@ export class BotWatcher {
 
   /** Learn what a submission record says about who answered what: answer → first input and its request id. */
   private noteEvidence(record: SubmissionRecord): void {
+    if (record.type === "write") {
+      const writeId = Number(record.id);
+      if (record.status === "queued") {
+        this.openSubmissions.add(writeId);
+        return;
+      }
+      this.openSubmissions.delete(writeId);
+      if (record.status === "done") {
+        this.passiveEntries.add(Number(record.entry));
+        if (this.passiveEntries.size > MAX_REMEMBERED) {
+          this.passiveEntries.delete(this.passiveEntries.values().next().value as number);
+        }
+      }
+      return;
+    }
     if (record.type !== "input") return;
     const id = Number(record.id);
     if (record.requestId !== undefined) this.rememberRequestId(id, record.requestId);
+    if (record.status === "placed" || record.status === "done") {
+      this.inputEntries.delete(id);
+      this.inputEntries.set(id, Number(record.entry));
+      if (this.inputEntries.size > MAX_REMEMBERED) {
+        this.inputEntries.delete(this.inputEntries.keys().next().value as number);
+      }
+    }
     if (record.status === "queued" || record.status === "placed") {
       this.openSubmissions.add(id);
       if (this.openSubmissions.size > MAX_REMEMBERED) {
@@ -681,7 +714,11 @@ export class BotWatcher {
       // answer, whether or not it has a request id: a record without one owns the
       // answer with an undefined origin, and a later folded input never supplies it.
       if (known === undefined || id < known.id) {
-        this.answers.set(Number(record.answer), { id, requestId: record.requestId });
+        this.answers.set(Number(record.answer), {
+          id,
+          requestId: record.requestId,
+          inputEntry: Number(record.entry),
+        });
       }
       if (this.answers.size > MAX_REMEMBERED) {
         this.answers.delete(this.answers.keys().next().value as number);
@@ -696,19 +733,24 @@ export class BotWatcher {
    */
   private async learnSubmissions(): Promise<void> {
     for (const id of this.openSubmissions) {
-      if (this.stopped) return;
-      try {
-        const submission = await this.harness.submission(id as SubmissionId, this.ctx);
-        if (this.stopped) return;
-        if (submission === undefined) {
-          this.openSubmissions.delete(id);
-          continue;
-        }
-        const record = await submission.status(this.ctx);
-        if (record.conversationId === this.convId) this.noteEvidence(record);
-      } catch {
-        return;
+      if (this.stopped || !(await this.learnSubmission(id))) return;
+    }
+  }
+
+  /** Re-read one submission's record; false when storage failed or the watcher stopped. */
+  private async learnSubmission(id: number): Promise<boolean> {
+    try {
+      const submission = await this.harness.submission(id as SubmissionId, this.ctx);
+      if (this.stopped) return false;
+      if (submission === undefined) {
+        this.openSubmissions.delete(id);
+        return true;
       }
+      const record = await submission.status(this.ctx);
+      if (record.conversationId === this.convId) this.noteEvidence(record);
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -725,6 +767,10 @@ export class BotWatcher {
     const high = value === undefined ? undefined : newestEntryId(value);
     await this.learnSubmissions();
     const completionsBefore = this.completions;
+    const liveRun = value === undefined ? undefined : liveOf(value).run;
+    const sameRun =
+      this.run?.key !== undefined && liveRun !== undefined && liveRun.inputs.includes(this.run.key);
+    let sawAssistant = false;
     let cursor: Cursor | undefined;
     do {
       if (this.stopped) return;
@@ -742,6 +788,9 @@ export class BotWatcher {
         if (this.stopped) return;
         const id = Number(entry.id);
         if (entry.kind === "pi.assistant") {
+          // A persisted failed attempt does not end the stream: its retry carries on.
+          const stopReason = (entry.model?.[0] as AssistantMessage | undefined)?.stopReason;
+          if (stopReason !== "aborted" && stopReason !== "error") sawAssistant = true;
           const owner = this.answers.get(id);
           let useInflight =
             this.inflight !== undefined && owner !== undefined && owner.id === this.run?.key;
@@ -753,7 +802,7 @@ export class BotWatcher {
             this.inflight = undefined;
             useInflight = false;
           }
-          const origin = owner === undefined ? undefined : runOriginOfRequestId(owner.requestId);
+          const origin = await this.recoveredOrigin(id, owner, sameRun);
           await this.completeEntry(entry, true, { origin, useInflight });
         }
         // Progress moves only past an entry once it is processed.
@@ -761,9 +810,39 @@ export class BotWatcher {
       }
       cursor = page.next;
     } while (cursor !== undefined);
+    // The same run is still in progress and no assistant entry could have ended the
+    // response: the stream carries on (recover applies its partial) under its own id.
+    if (sameRun && !sawAssistant && this.inflight !== undefined && !this.inflight.heldBack) return;
     // Not finished by a definite entry: the bubble would never complete.
     if (this.inflight !== undefined && !this.inflight.heldBack) this.closeBubble();
     this.inflight = undefined;
+  }
+
+  /**
+   * The origin of a recovered assistant entry, only when its run is provable: the
+   * entry that answered a run, any entry between that run's first input and its
+   * answer (one generation runs at a time) that no passive write appended, or, for the run still in progress, an
+   * entry after its first input.  Anything else has no origin.
+   */
+  private async recoveredOrigin(
+    id: number,
+    owner: { id: number; requestId: string | undefined } | undefined,
+    sameRun: boolean,
+  ): Promise<MessageOrigin | undefined> {
+    if (owner !== undefined) return runOriginOfRequestId(owner.requestId);
+    // A passive write can land inside any run's range: it proves nothing about a run.
+    if (this.passiveEntries.has(id)) return undefined;
+    for (const [answerId, run] of this.answers) {
+      if (run.inputEntry < id && id < answerId) return runOriginOfRequestId(run.requestId);
+    }
+    const key = this.run?.key;
+    if (!sameRun || key === undefined) return undefined;
+    let inputEntry = this.inputEntries.get(key);
+    if (inputEntry === undefined) {
+      await this.learnSubmission(key);
+      inputEntry = this.inputEntries.get(key);
+    }
+    return inputEntry !== undefined && inputEntry < id ? this.currentOrigin() : undefined;
   }
 
   // ── Origin ─────────────────────────────────────────────────────────────────
@@ -1071,7 +1150,7 @@ export class BotWatcher {
    * Present one committed assistant entry: `message.completed` (under the
    * history id), the preview and `bot.updated`.  Once per entry id.  An aborted
    * or errored entry, an empty one and `NO_REPLY` present nothing.  A `recovered`
-   * entry was not watched streaming, and its run is not known, so it carries no origin.
+   * entry was not watched streaming, so it carries only the origin recovery could prove.
    */
   private async completeEntry(
     entry: EntryRecord,

@@ -18,6 +18,20 @@ export const CONV_ID = 7;
 
 /** Exposes the reducer so a test can feed frames in the order the observers record them. */
 export class FrameWatcher extends BotWatcher {
+  /** Every view the reducer applied, whether queued or fed directly. */
+  appliedViews: Array<{ value: ConversationView; inserted?: EntryRecord[] }> = [];
+
+  protected override applyView(value: ConversationView, inserted?: EntryRecord[]): Promise<void> {
+    this.appliedViews.push({ value, inserted });
+    return super.applyView(value, inserted);
+  }
+  /** Settles once the queue is drained: the drain-completion signal for `observe`. */
+  async drained(): Promise<void> {
+    while (this["draining"] || this["queue"].length > 0) {
+      await this["draining"];
+      await Promise.resolve();
+    }
+  }
   seedFrame(value: ConversationView): Promise<void> {
     return this.seed(value).then(() => {
       this.seeded = true;

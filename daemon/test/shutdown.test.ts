@@ -32,6 +32,28 @@ function make(over: Partial<Parameters<typeof createShutdown>[0]> = {}) {
 afterEach(() => vi.useRealTimers());
 
 describe("shutdown", () => {
+  it("keeps the first cleanup but uses the highest exit code requested", async () => {
+    let release!: () => void;
+    const pending = new Promise<void>((r) => (release = r));
+    const t = make({ inFlight: () => [pending] });
+    const first = t.shutdown(0, "stdin closed\n");
+    const later = t.shutdown(1, "session failed\n");
+    expect(later).toBe(first);
+    release();
+    await first;
+    expect(t.codes).toEqual([1]);
+    expect(t.lines).toEqual(["stdin closed\n"]);
+  });
+
+  it("force-exits with the raised code when the backstop fires", async () => {
+    vi.useFakeTimers();
+    const t = make({ inFlight: () => [new Promise<void>(() => {})], backstopMs: 10 });
+    void t.shutdown(0, "x\n");
+    void t.shutdown(1, "y\n");
+    await vi.advanceTimersByTimeAsync(20);
+    expect(t.forceExit).toHaveBeenCalledWith(1);
+  });
+
   it("drains in-flight, then closes core and harness, then sets the exit code", async () => {
     let release!: () => void;
     const pending = new Promise<void>((r) => (release = r));

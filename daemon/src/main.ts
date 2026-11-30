@@ -10,5 +10,5 @@ if (!isSupportedNode(process.versions.node)) {
   // EX_CONFIG: the app must surface this permanent startup failure, not retry.
   process.exitCode = 78;
 } else {
-  await import("./daemon.js");
+  await import("./daemon-impl.mjs");
 }

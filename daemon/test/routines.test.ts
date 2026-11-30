@@ -3906,6 +3906,22 @@ describe("a retry after a failed withdrawal", () => {
     expect(await f.service.pause(f.convId, "r1")).toMatchObject({ ok: true });
   }, 60_000);
 
+  it("finishes the recorded cancellation before Resume creates a replacement runner", async () => {
+    const f = await queuedRoutine({ beforeWithdrawal: failOnce() });
+
+    await expect(f.service.pause(f.convId, "r1")).rejects.toThrow("storage hiccup");
+    expect((await routine(f, "r1")).cancelling).not.toBeNull();
+
+    const resumed = await f.service.resume(f.convId, "r1");
+    expect(resumed).toMatchObject({ ok: true });
+    expect((await routineSubmissions(f, "r1"))[0]).toMatchObject({ status: "unanswered" });
+    const after = await routine(f, "r1");
+    expect(after.cancelling).toBeNull();
+    expect(after.runs[0]).toMatchObject({ status: "missed", reason: "paused" });
+    expect(after.active).toBe(true);
+    expect(after.taskId).not.toBe(0);
+  }, 60_000);
+
   it("resumes the fenced delete when remove is retried", async () => {
     const f = await queuedRoutine({ beforeWithdrawal: failOnce() });
 
@@ -4392,8 +4408,12 @@ describe("a routine whose runner faulted", () => {
       return task?.state.status === "terminal" && task.state.outcome.status === "faulted";
     });
     state.boom = false;
-    const report = () =>
+    // `onTaskFaulted` is fire-and-forget.  Its handler takes the bot's lifecycle queue
+    // synchronously, so a reconcile queued right after it finishes only once the handler has.
+    const report = (): Promise<void> => {
       fx.service.onTaskFaulted({ kind: "hydra.routine", conversationId: fx.convId });
+      return fx.service.reconcile(fx.convId);
+    };
     return { fx, taskId, report };
   }
 
@@ -4401,8 +4421,7 @@ describe("a routine whose runner faulted", () => {
     // Fault report after the resume.
     const a = await faultedNotYetPaused();
     expect(await a.fx.service.resume(a.fx.convId, "r1")).toMatchObject({ ok: true });
-    a.report();
-    await sleep(300);
+    await a.report();
     const afterA = await routine(a.fx, "r1");
     expect(afterA).toMatchObject({ active: true });
     expect(afterA.taskId).not.toBe(a.taskId);
@@ -4410,13 +4429,51 @@ describe("a routine whose runner faulted", () => {
 
     // Fault report racing the resume.
     const b = await faultedNotYetPaused();
-    b.report();
+    const reported = b.report();
     expect(await b.fx.service.resume(b.fx.convId, "r1")).toMatchObject({ ok: true });
-    await sleep(300);
+    await reported;
     const afterB = await routine(b.fx, "r1");
     expect(afterB).toMatchObject({ active: true });
     expect(afterB.taskId).not.toBe(b.taskId);
     expect(afterB.pausedReason).toBeUndefined();
+  }, 60_000);
+
+  it("resume cancels what a faulted runner left outstanding", async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), "hydra-routines-"));
+    _tmpDirs.push(tmpDir);
+    const withdrawn: string[] = [];
+    const fx = await makeFixture({
+      storage: await openNodeSqliteStorage(join(tmpDir, "harness.sqlite")),
+      seams: {
+        beforeWake: async () => {
+          throw new Error("wake failed");
+        },
+        beforeWithdrawal: async ({ routineId }) => void withdrawn.push(routineId),
+      },
+    });
+    await say(fx, "hold");
+    await waitFor(() => fx.prompts.includes("hold"));
+    await fx.service.create(fx.convId, {
+      name: "Doomed",
+      instruction: "Never runs.",
+      rule: { kind: "every", minutes: 0.02 },
+    });
+    await fx.service.runNow(fx.convId, "r1", "c1");
+    await waitFor(async () =>
+      (await routineSubmissions(fx, "r1")).some((item) => item.status === "queued"),
+    );
+    const taskId = (await routine(fx, "r1")).taskId;
+    await waitFor(async () => {
+      const task = await fx.harness.getTask(taskId as never, ctx);
+      return task?.state.status === "terminal" && task.state.outcome.status === "faulted";
+    });
+
+    expect(await fx.service.resume(fx.convId, "r1")).toMatchObject({ ok: true });
+    expect(withdrawn).toEqual(["r1"]);
+    const after = await routine(fx, "r1");
+    expect(after).toMatchObject({ active: true, cancelling: null });
+    expect(after.taskId).not.toBe(taskId);
+    expect((await routineSubmissions(fx, "r1"))[0]).toMatchObject({ status: "unanswered" });
   }, 60_000);
 
   it("keeps an edited faulted routine paused until an explicit resume", async () => {
