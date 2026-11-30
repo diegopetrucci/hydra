@@ -839,6 +839,7 @@ describe("dropped frames", () => {
     stored: ReturnType<typeof assistantEntry>[],
     records: Record<number, { status: string; answer?: number; requestId: string }>,
     partial: string,
+    entriesOf?: (query: { minEntryId: number }, cursor: unknown) => unknown,
   ) {
     const submissions = Object.fromEntries(
       Object.entries(records).map(([id, record]) => [
@@ -849,9 +850,10 @@ describe("dropped frames", () => {
     const { watcher, emitted } = makeWatcher({
       harness: {
         conversation: async () => ({
-          entries: async (query: { minEntryId: number }) => ({
-            items: stored.filter((entry) => Number(entry.id) >= query.minEntryId),
-          }),
+          entries: async (query: { minEntryId: number }, _size: number, cursor: unknown) =>
+            entriesOf !== undefined
+              ? entriesOf(query, cursor)
+              : { items: stored.filter((entry) => Number(entry.id) >= query.minEntryId) },
         }),
         submission: async (id: number) =>
           submissions[id] === undefined ? undefined : { status: async () => submissions[id] },
@@ -904,6 +906,39 @@ describe("dropped frames", () => {
     const idle = kinds.indexOf("activity:idle", firstDone);
     expect(idle).toBeGreaterThan(firstDone);
     expect(idle).toBeLessThan(kinds.indexOf("message.completed", firstDone + 1));
+    expect(activities(emitted).filter((activity) => activity === "idle")).toHaveLength(1);
+  });
+
+  it("keeps the streaming bubble out of a retried recovery that already announced an entry", async () => {
+    const stored = [assistantEntry(11, "One"), assistantEntry(12, "Two")];
+    let failed = false;
+    const { watcher, emitted, streamingId } = await streamingOver(
+      stored,
+      { 1: { status: "done", answer: 12, requestId: HUMAN_REQUEST_ID } },
+      "Tw",
+      (query, cursor) => {
+        if (cursor === undefined && query.minEntryId <= 11)
+          return { items: [stored[0]], next: "p2" };
+        if (cursor === "p2" && !failed) {
+          failed = true;
+          throw new Error("read failed");
+        }
+        return { items: stored.filter((entry) => Number(entry.id) >= query.minEntryId) };
+      },
+    );
+    watcher["enqueue"]({
+      kind: "lost",
+      value: frame({ entries: stored, run: { inputs: [1] }, partial: "Tw" }),
+    });
+    await watcher.drained();
+    expect(failed).toBe(true);
+
+    watcher.observe(frame({ entries: stored, run: { inputs: [1] }, partial: "Tw" }));
+    await watcher.drained();
+
+    const done = completed(emitted);
+    expect(done.map((e) => e.message.id)).toEqual(["11", "12"]);
+    expect(done.map((e) => e.messageId)).not.toContain(streamingId);
     expect(activities(emitted).filter((activity) => activity === "idle")).toHaveLength(1);
   });
 

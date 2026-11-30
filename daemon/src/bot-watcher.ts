@@ -373,6 +373,8 @@ export class BotWatcher {
   private viewCursor = 0;
   private failedRecovery: { kind: "lost"; value: ConversationView | undefined } | undefined;
   private recoveryAttempts = 0;
+  /** Completions count at the start of the recovery pass in progress, kept across its retries. */
+  private recoveryBaseline: number | undefined;
   /** Newest entry at attach: older ones are history, reported by resync. */
   private baseline = 0;
   private seenFailure?: string;
@@ -624,6 +626,7 @@ export class BotWatcher {
     const attempts = (this.recoveryAttempts += 1);
     if (attempts >= MAX_RECOVERY_ATTEMPTS) {
       this.recoveryAttempts = 0;
+      this.recoveryBaseline = undefined;
       this.reportResync();
       return;
     }
@@ -684,6 +687,7 @@ export class BotWatcher {
       this.setActivity(this.desiredActivity(live));
     }
     this.recoveryAttempts = 0;
+    this.recoveryBaseline = undefined;
     this.reportResync();
   }
 
@@ -785,7 +789,7 @@ export class BotWatcher {
     if (conversation === undefined || this.stopped) return;
     const high = value === undefined ? undefined : newestEntryId(value);
     await this.learnSubmissions();
-    const completionsBefore = this.completions;
+    const completionsBefore = (this.recoveryBaseline ??= this.completions);
     const liveRun = value === undefined ? undefined : liveOf(value).run;
     const sameRun =
       this.run?.key !== undefined && liveRun !== undefined && liveRun.inputs.includes(this.run.key);
