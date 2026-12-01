@@ -286,7 +286,7 @@ describe("run failure auth classification", () => {
     const errorEvent = emitted.find((e) => e.event === "bot.error");
     expect(errorEvent).toMatchObject({
       code: "auth_required",
-      message: "Anthropic API key is missing or invalid.",
+      message: "Sign-in has expired or is missing.",
     });
     // bot.activity idle must be emitted after the error.
     expect(emitted.at(-1)).toMatchObject({ event: "bot.activity", activity: "idle" });

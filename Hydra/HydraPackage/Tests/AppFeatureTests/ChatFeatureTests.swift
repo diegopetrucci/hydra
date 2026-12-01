@@ -331,6 +331,44 @@ struct ChatFeatureTests {
         await store.receive(\.delegate)  // .authRequired
     }
 
+    @Test("a send rejected for auth fails only that message, names the provider, and leaves a streaming reply alone")
+    func rejectedSendLeavesStreamingReplyAlone() async {
+        var initial = ChatFeature.State(botID: "1", botName: "Helper")
+        initial.isHistoryLoading = false
+        initial.isStreaming = true
+        initial.activity = .thinking
+        initial.messages = [ChatMessage.streaming(streamingID: "msg-s", now: fixedDate)]
+        initial.lastUserClientMessageID = "earlier"
+        let store = TestStore(initialState: initial) {
+            ChatFeature()
+        } withDependencies: {
+            $0.daemonClient.botsSend = { _, _, _ in
+                SendResult(accepted: false, code: "auth_required", providerID: "openai")
+            }
+            $0.date.now = fixedDate
+            $0.uuid = .constant(UUID(uuidString: fixedClientID)!)
+        }
+
+        await store.send(.set(\.composerText, "Hi")) { $0.composerText = "Hi" }
+        await store.send(.sendButtonTapped) {
+            $0.composerText = ""
+            $0.awaitingReplyClientMessageID = fixedClientID
+            $0.messages.append(ChatMessage.optimistic(clientMessageID: fixedClientID, text: "Hi", now: fixedDate))
+        }
+        await store.receive(\._sendRejected) {
+            $0.awaitingReplyClientMessageID = nil
+            $0.messages[id: fixedClientID]?.kind = .failed(
+                clientMessageID: fixedClientID,
+                reason: "Authentication required"
+            )
+        }
+        await store.receive(\.delegate)
+        // The unrelated reply is still streaming, and Retry did not move to another message.
+        #expect(store.state.isStreaming)
+        #expect(store.state.messages[id: "msg-s"] != nil)
+        #expect(store.state.lastUserClientMessageID == "earlier")
+    }
+
     @Test("delta events accumulate text in streaming bubble")
     func deltaAccumulates() async {
         let store = TestStore(
@@ -994,7 +1032,7 @@ struct ChatFeatureTests {
         #expect(sentClientID.value == newClientID, "Retry must use the UUID drawn from the uuid dependency")
     }
 
-    @Test("auth_required bot.error clears streaming state and emits delegate")
+    @Test("auth_required bot.error clears streaming state and shows the failed message")
     func authRequiredBotError() async {
         let streamingMsg = ChatMessage.streaming(streamingID: "msg-s", now: fixedDate)
         var initialState = ChatFeature.State(botID: "1", botName: "Helper")
@@ -1015,9 +1053,17 @@ struct ChatFeatureTests {
         ) {
             $0.isStreaming = false
             $0.activity = .idle
-            $0.messages = []  // streaming bubble removed
+            // The streaming bubble becomes the inline error; the app decides on the sheet.
+            $0.messages = [
+                ChatMessage(
+                    id: "msg-s",
+                    role: "assistant",
+                    text: "No credentials.",
+                    createdAt: fixedDate,
+                    kind: .botError(message: "No credentials.", retryClientMessageID: nil)
+                )
+            ]
         }
-        await store.receive(\.delegate)  // .authRequired
     }
 
     // MARK: - History merge

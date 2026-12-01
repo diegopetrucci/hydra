@@ -30,8 +30,27 @@ private let stubBots: [Bot] = [
 ]
 
 private let stubAuthStatus = AuthStatusResult(
-    providers: [ProviderStatus(providerID: "anthropic", type: "api_key", source: "stored")]
+    providers: [ProviderStatus(providerID: "anthropic", type: "api_key", source: "stored")],
+    activeProvider: "anthropic"
 )
+
+/// The Accounts state the reducer derives from `status`.
+private func accounts(for status: AuthStatusResult) -> AccountsFeature.State {
+    var state = AccountsFeature.State()
+    state.apply(status)
+    return state
+}
+
+/// Both providers signed in, with `active` picked.
+private func bothSignedIn(active: String?) -> AuthStatusResult {
+    AuthStatusResult(
+        providers: [
+            ProviderStatus(providerID: "anthropic", type: "oauth", source: "stored"),
+            ProviderStatus(providerID: "openai", type: "oauth", source: "stored"),
+        ],
+        activeProvider: active
+    )
+}
 
 // MARK: - Main bot fixtures
 
@@ -138,7 +157,10 @@ struct AppFeatureTests {
         // Release auth first — credentials present, no login shown.
         authCont.yield(stubAuthStatus)
         authCont.finish()
-        await store.receive(\.authStatusReceived) { $0.isSignedIn = true }
+        await store.receive(\.authStatusReceived) {
+            $0.isSignedIn = true
+            $0.accounts = accounts(for: stubAuthStatus)
+        }
 
         // Release bots.
         botsCont.yield(stubBots)
@@ -239,7 +261,10 @@ struct AppFeatureTests {
         // Release auth first.
         authCont.yield(stubAuthStatus)
         authCont.finish()
-        await store.receive(\.authStatusReceived) { $0.isSignedIn = true }
+        await store.receive(\.authStatusReceived) {
+            $0.isSignedIn = true
+            $0.accounts = accounts(for: stubAuthStatus)
+        }
 
         // Release bots.
         botsCont.yield([])
@@ -280,7 +305,10 @@ struct AppFeatureTests {
         // Release auth first.
         authCont.yield(stubAuthStatus)
         authCont.finish()
-        await store.receive(\.authStatusReceived) { $0.isSignedIn = true }
+        await store.receive(\.authStatusReceived) {
+            $0.isSignedIn = true
+            $0.accounts = accounts(for: stubAuthStatus)
+        }
 
         // Release bots error.
         botsErrCont.yield(DaemonError(code: "internal_error", message: "DB error"))
@@ -385,6 +413,7 @@ struct AppFeatureTests {
         } withDependencies: {
             $0.daemonClient.hello = { for await v in helloStream { return v }; fatalError() }
             $0.daemonClient.botsList = { for await v in botsStream { return v }; fatalError() }
+            $0.daemonClient.authStatus = { throw DaemonError(code: "unused", message: "not under test") }
         }
 
         await store.send(.daemonEvent(.connectionChanged(.reconnected))) {
@@ -654,7 +683,10 @@ struct AppFeatureTests {
             AppFeature()
         }
 
-        await store.send(.authStatusReceived(stubAuthStatus)) { $0.isSignedIn = true }
+        await store.send(.authStatusReceived(stubAuthStatus)) {
+            $0.isSignedIn = true
+            $0.accounts = accounts(for: stubAuthStatus)
+        }
         #expect(!store.state.isNewBotTipEligible)  // bot list not loaded yet
         await store.send(.botsLoaded([])) { $0.hasLoadedBots = true }
         #expect(store.state.isNewBotTipEligible)
@@ -666,7 +698,10 @@ struct AppFeatureTests {
             AppFeature()
         }
 
-        await store.send(.authStatusReceived(stubAuthStatus)) { $0.isSignedIn = true }
+        await store.send(.authStatusReceived(stubAuthStatus)) {
+            $0.isSignedIn = true
+            $0.accounts = accounts(for: stubAuthStatus)
+        }
         await store.send(.botsLoaded(stubBots)) {
             $0.bots = IdentifiedArray(uniqueElements: stubBots)
             $0.hasLoadedBots = true
@@ -694,7 +729,7 @@ struct AppFeatureTests {
         #expect(store.state.isNewBotTipEligible)
     }
 
-    @Test("tip not eligible after sign out")
+    @Test("tip not eligible after the last provider signs out")
     func tipNotEligibleAfterSignOut() async {
         let store = TestStore(
             initialState: AppFeature.State(
@@ -704,12 +739,15 @@ struct AppFeatureTests {
             )
         ) {
             AppFeature()
-        } withDependencies: {
-            $0.daemonClient.authLogout = { _ in true }
         }
 
         #expect(store.state.isNewBotTipEligible)
-        await store.send(.signOutMenuItemTapped) { $0.isSignedIn = false }
+        await store.send(.daemonEvent(.authChanged(stubNoCredentialStatus))) {
+            $0.authEpoch = 1
+            $0.isSignedIn = false
+            $0.accounts = accounts(for: stubNoCredentialStatus)
+            $0.login = LoginFeature.State()
+        }
         #expect(!store.state.isNewBotTipEligible)
     }
 
@@ -719,13 +757,17 @@ struct AppFeatureTests {
             initialState: AppFeature.State(
                 daemonStatus: .connected,
                 isSignedIn: true,
-                hasLoadedBots: true
+                hasLoadedBots: true,
+                accounts: accounts(for: stubAuthStatus)
             )
         ) {
             AppFeature()
+        } withDependencies: {
+            $0.daemonClient.authStatus = { stubAuthStatus }
         }
 
-        await store.send(.daemonEvent(.botError(botID: "1", code: "auth_required", message: "No credentials", background: false))) {
+        await store.send(.daemonEvent(.botError(botID: "1", code: "auth_required", message: "No credentials", background: false, providerID: "anthropic")))
+        await store.receive(\._authRequiredChecked) {
             $0.isSignedIn = false
             $0.login = LoginFeature.State()
         }
@@ -766,21 +808,233 @@ struct AppFeatureTests {
 
     // MARK: - Auth required → login
 
-    @Test("auth_required bot.error presents login sheet")
-    func authRequiredBotErrorPresentsLogin() async {
+    @Test("auth_required naming the active provider presents the login sheet")
+    func authRequiredActiveProviderPresentsLogin() async {
         let store = TestStore(
             initialState: AppFeature.State(
                 bots: IdentifiedArray(uniqueElements: stubBots),
                 daemonStatus: .connected,
-                isSignedIn: true
+                isSignedIn: true,
+                accounts: accounts(for: bothSignedIn(active: "openai"))
+            )
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.daemonClient.authStatus = { bothSignedIn(active: "openai") }
+        }
+
+        await store.send(.daemonEvent(.botError(botID: "1", code: "auth_required", message: "ChatGPT sign-in has expired or is missing.", background: false, providerID: "openai")))
+        await store.receive(\._authRequiredChecked) {
+            $0.isSignedIn = false
+            $0.login = LoginFeature.State()
+        }
+    }
+
+    @Test("an old provider's auth_required arriving BEFORE auth.changed shows no sheet")
+    func staleAuthRequiredBeforeAuthChanged() async {
+        // Cached state still says Claude is active, but the daemon has already switched
+        // to ChatGPT: the fresh auth.status (served after the switch) decides.
+        let store = TestStore(
+            initialState: AppFeature.State(
+                daemonStatus: .connected,
+                isSignedIn: true,
+                accounts: accounts(for: bothSignedIn(active: "anthropic"))
+            )
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.daemonClient.authStatus = { bothSignedIn(active: "openai") }
+        }
+
+        await store.send(.daemonEvent(.botError(botID: "9", code: "auth_required", message: "x", background: false, providerID: "anthropic")))
+        await store.receive(\._authRequiredChecked) {
+            $0.accounts = accounts(for: bothSignedIn(active: "openai"))
+        }
+        #expect(store.state.login == nil)
+        #expect(store.state.isSignedIn)
+
+        // The auth.changed that follows changes nothing more.
+        await store.send(.daemonEvent(.authChanged(bothSignedIn(active: "openai")))) {
+            $0.authEpoch = 1
+        }
+        #expect(store.state.login == nil)
+    }
+
+    @Test("an old provider's auth_required arriving AFTER auth.changed shows no sheet")
+    func staleAuthRequiredAfterAuthChanged() async {
+        let store = TestStore(
+            initialState: AppFeature.State(
+                daemonStatus: .connected,
+                isSignedIn: true,
+                accounts: accounts(for: bothSignedIn(active: "anthropic"))
+            )
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.daemonClient.authStatus = { bothSignedIn(active: "openai") }
+        }
+
+        await store.send(.daemonEvent(.authChanged(bothSignedIn(active: "openai")))) {
+            $0.authEpoch = 1
+            $0.accounts = accounts(for: bothSignedIn(active: "openai"))
+        }
+        await store.send(.daemonEvent(.botError(botID: "9", code: "auth_required", message: "x", background: false, providerID: "anthropic")))
+        await store.receive(\._authRequiredChecked)
+        #expect(store.state.login == nil)
+    }
+
+    @Test("a rejected send names its provider: the active one opens the sheet, another does not")
+    func rejectedSendDecidesByProvider() async {
+        let store = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                selectedBotID: "1",
+                daemonStatus: .connected,
+                isSignedIn: true,
+                chat: ChatFeature.State(botID: "1", botName: "Helper"),
+                accounts: accounts(for: bothSignedIn(active: "openai"))
+            )
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.daemonClient.authStatus = { bothSignedIn(active: "openai") }
+        }
+
+        await store.send(.chat(.delegate(.authRequired(providerID: "anthropic"))))
+        await store.receive(\._authRequiredChecked)
+        #expect(store.state.login == nil)
+
+        await store.send(.chat(.delegate(.authRequired(providerID: "openai"))))
+        await store.receive(\._authRequiredChecked) {
+            $0.isSignedIn = false
+            $0.login = LoginFeature.State()
+        }
+    }
+
+    @Test("auth_required naming a non-active provider shows no sheet but keeps the failed message")
+    func authRequiredNonActiveProviderShowsNoSheet() async {
+        var chat = chatState()
+        chat.lastUserClientMessageID = "client-1"
+        let store = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                selectedBotID: "1",
+                daemonStatus: .connected,
+                isSignedIn: true,
+                chat: chat,
+                accounts: accounts(for: bothSignedIn(active: "openai"))
+            )
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+            $0.uuid = .constant(UUID(uuidString: "00000000-0000-0000-0000-0000000000AB")!)
+            $0.daemonClient.authStatus = { bothSignedIn(active: "openai") }
+        }
+
+        await store.send(.daemonEvent(.botError(botID: "1", code: "auth_required", message: "Claude sign-in has expired or is missing.", background: false, providerID: "anthropic")))
+        await store.receive(\.chat) {
+            $0.chat?.messages = [
+                ChatMessage(
+                    id: "00000000-0000-0000-0000-0000000000AB",
+                    role: "assistant",
+                    text: "Claude sign-in has expired or is missing.",
+                    createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+                    kind: .botError(message: "Claude sign-in has expired or is missing.", retryClientMessageID: "client-1")
+                )
+            ]
+        }
+        await store.receive(\._authRequiredChecked)
+        #expect(store.state.login == nil)
+    }
+
+    @Test("auth_required naming no provider shows the sheet only while signed out")
+    func authRequiredUnnamedProvider() async {
+        let signedIn = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                selectedBotID: "1",
+                daemonStatus: .connected,
+                isSignedIn: true,
+                chat: ChatFeature.State(botID: "1", botName: "Helper"),
+                accounts: accounts(for: stubAuthStatus)
             )
         ) {
             AppFeature()
         }
+        // A bot whose chat is not open: only the sheet decision runs.
+        await signedIn.send(.daemonEvent(.botError(botID: "2", code: "auth_required", message: "Sign-in has expired or is missing.", background: false)))
+        await signedIn.send(.chat(.delegate(.authRequired(providerID: nil))))
+        #expect(signedIn.state.login == nil)
 
-        await store.send(.daemonEvent(.botError(botID: "1", code: "auth_required", message: "No credentials", background: false))) {
-            $0.isSignedIn = false
+        let signedOut = TestStore(
+            initialState: AppFeature.State(
+                bots: IdentifiedArray(uniqueElements: stubBots),
+                daemonStatus: .connected,
+                isSignedIn: false
+            )
+        ) {
+            AppFeature()
+        }
+        await signedOut.send(.daemonEvent(.botError(botID: "1", code: "auth_required", message: "Sign-in has expired or is missing.", background: false))) {
             $0.login = LoginFeature.State()
+        }
+    }
+
+    @Test("an open sign-in sheet is not replaced by a later auth_required")
+    func authRequiredKeepsOpenSheet() async {
+        var login = LoginFeature.State()
+        login.loginID = "login-1"
+        let store = TestStore(
+            initialState: AppFeature.State(
+                daemonStatus: .connected,
+                isSignedIn: false,
+                login: login
+            )
+        ) {
+            AppFeature()
+        }
+        await store.send(.daemonEvent(.botError(botID: "2", code: "auth_required", message: "Sign-in has expired or is missing.", background: false)))
+        #expect(store.state.login?.loginID == "login-1")
+    }
+
+    @Test("not_eligible and usage_limit are ordinary bot errors: no sheet")
+    func eligibilityAndUsageErrorsAreOrdinary() async {
+        for (code, message) in [
+            ("not_eligible", "Your ChatGPT plan can't be used from other apps."),
+            ("usage_limit", "You've reached your ChatGPT usage limit."),
+        ] {
+            var chat = chatState()
+            chat.lastUserClientMessageID = "client-1"
+            let store = TestStore(
+                initialState: AppFeature.State(
+                    bots: IdentifiedArray(uniqueElements: stubBots),
+                    selectedBotID: "1",
+                    daemonStatus: .connected,
+                    isSignedIn: true,
+                    chat: chat,
+                    accounts: accounts(for: bothSignedIn(active: "openai"))
+                )
+            ) {
+                AppFeature()
+            } withDependencies: {
+                $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+                $0.uuid = .constant(UUID(uuidString: "00000000-0000-0000-0000-0000000000AB")!)
+            }
+            await store.send(.daemonEvent(.botError(botID: "1", code: code, message: message, background: false, providerID: "openai")))
+            await store.receive(\.chat) {
+                $0.chat?.messages = [
+                    ChatMessage(
+                        id: "00000000-0000-0000-0000-0000000000AB",
+                        role: "assistant",
+                        text: message,
+                        createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+                        kind: .botError(message: message, retryClientMessageID: "client-1")
+                    )
+                ]
+            }
+            #expect(store.state.login == nil)
+            #expect(store.state.isSignedIn)
         }
     }
 
@@ -823,24 +1077,489 @@ struct AppFeatureTests {
         }
     }
 
-    @Test("auth_required via chat delegate presents login")
-    func chatDelegateAuthRequiredPresentsLogin() async {
+    // MARK: - Accounts
+
+    @Test("auth.changed updates the accounts, including the fallback after a sign-out")
+    func authChangedUpdatesAccounts() async {
+        let both = bothSignedIn(active: "anthropic")
         let store = TestStore(
             initialState: AppFeature.State(
-                bots: IdentifiedArray(uniqueElements: stubBots),
-                selectedBotID: "1",
                 daemonStatus: .connected,
                 isSignedIn: true,
-                chat: ChatFeature.State(botID: "1", botName: "Helper")
+                accounts: accounts(for: both)
             )
         ) {
             AppFeature()
         }
 
-        await store.send(.chat(.delegate(.authRequired))) {
+        // Claude signs out; the bots move to ChatGPT, so no sheet.
+        let fallback = AuthStatusResult(
+            providers: [
+                ProviderStatus(providerID: "anthropic", type: nil, source: nil),
+                ProviderStatus(providerID: "openai", type: "oauth", source: "stored"),
+            ],
+            activeProvider: "openai"
+        )
+        await store.send(.daemonEvent(.authChanged(fallback))) {
+            $0.authEpoch = 1
+            $0.accounts = accounts(for: fallback)
+        }
+        #expect(store.state.login == nil)
+        #expect(store.state.accounts.activeProvider == .openai)
+
+        // The last provider signs out: the sheet comes up.
+        await store.send(.daemonEvent(.authChanged(stubNoCredentialStatus))) {
+            $0.authEpoch = 2
+            $0.isSignedIn = false
+            $0.accounts = accounts(for: stubNoCredentialStatus)
+            $0.login = LoginFeature.State()
+        }
+    }
+
+    @Test("Accounts Sign In opens the sheet and starts that provider's login")
+    func accountsSignInStartsLogin() async {
+        let requested = LockIsolated<[String]>([])
+        let store = TestStore(
+            initialState: AppFeature.State(
+                daemonStatus: .connected,
+                isSignedIn: true,
+                accounts: accounts(for: stubAuthStatus)
+            )
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.daemonClient.authLogin = { providerID, _ in
+                requested.withValue { $0.append(providerID) }
+                return "login-1"
+            }
+        }
+        store.exhaustivity = .off
+
+        await store.send(.accounts(.signInButtonTapped(.openai)))
+        await store.receive(\.accounts.delegate.signInRequested)
+        await store.receive(\.login.presented.signInButtonTapped)
+        await store.receive(\.login.presented._loginStarted)
+        #expect(requested.value == ["openai"])
+        #expect(store.state.login?.provider == .openai)
+        #expect(store.state.login?.loginID == "login-1")
+        #expect(store.state.loginHost == .settings)
+    }
+
+    @Test("launch and auth_required present the sheet in the main window")
+    func launchAndAuthRequiredUseMainHost() async {
+        let store = TestStore(initialState: AppFeature.State(daemonStatus: .connected, isSignedIn: true)) {
+            AppFeature()
+        }
+        await store.send(.authStatusReceived(stubNoCredentialStatus)) {
+            $0.isSignedIn = false
+            $0.accounts = accounts(for: stubNoCredentialStatus)
+            $0.login = LoginFeature.State()
+        }
+        #expect(store.state.loginHost == .main)
+
+        let required = TestStore(
+            initialState: AppFeature.State(
+                daemonStatus: .connected,
+                isSignedIn: true,
+                accounts: accounts(for: stubAuthStatus)
+            )
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.daemonClient.authStatus = { stubAuthStatus }
+        }
+        await required.send(.daemonEvent(.botError(botID: "9", code: "auth_required", message: "x", background: false, providerID: "anthropic")))
+        await required.receive(\._authRequiredChecked) {
             $0.isSignedIn = false
             $0.login = LoginFeature.State()
         }
+        #expect(required.state.loginHost == .main)
+    }
+
+    @Test("closing Settings cancels its sign-in and re-presents in main when signed out")
+    func settingsClosedCancelsHostedLogin() async {
+        let cancelled = LockIsolated<[String]>([])
+        var login = LoginFeature.State()
+        login.loginID = "login-1"
+        let store = TestStore(
+            initialState: AppFeature.State(
+                daemonStatus: .connected,
+                isSignedIn: false,
+                login: login,
+                loginHost: .settings
+            )
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.daemonClient.authCancel = { id in
+                cancelled.withValue { $0.append(id) }
+                return true
+            }
+        }
+        await store.send(.settingsClosed) {
+            $0.login = nil
+            $0.loginHost = .main
+        }
+        await store.receive(\._presentMainLogin) { $0.login = LoginFeature.State() }
+        #expect(cancelled.value == ["login-1"])
+    }
+
+    /// A login whose `auth.login` reply the test releases by hand. Unlike an `AsyncStream`
+    /// loop, a checked continuation ignores task cancellation, like the real controller.
+    private func suspendedLogin() -> (
+        login: @Sendable (String, String?) async throws -> String,
+        release: @Sendable (String) -> Void
+    ) {
+        let continuation = LockIsolated<CheckedContinuation<String, Never>?>(nil)
+        return (
+            { _, _ in
+                await withCheckedContinuation { cont in continuation.setValue(cont) }
+            },
+            { id in continuation.value?.resume(returning: id) }
+        )
+    }
+
+    @Test("closing Settings before auth.login answers still cancels that login when its id arrives")
+    func settingsClosedBeforeLoginIDCancelsLate() async {
+        for signedIn in [true, false] {
+            let cancelled = LockIsolated<[String]>([])
+            let suspended = suspendedLogin()
+            let store = TestStore(
+                initialState: AppFeature.State(
+                    daemonStatus: .connected,
+                    isSignedIn: signedIn,
+                    accounts: accounts(for: signedIn ? stubAuthStatus : stubNoCredentialStatus)
+                )
+            ) {
+                AppFeature()
+            } withDependencies: {
+                $0.daemonClient.authLogin = suspended.login
+                $0.daemonClient.authCancel = { id in
+                    cancelled.withValue { $0.append(id) }
+                    return true
+                }
+            }
+            store.exhaustivity = .off
+
+            await store.send(.accounts(.signInButtonTapped(.openai)))
+            await store.receive(\.login.presented.signInButtonTapped)
+            #expect(store.state.loginHost == .settings)
+
+            // Settings closes while the login request is still unanswered.
+            await store.send(.settingsClosed)
+            #expect(cancelled.value.isEmpty)
+
+            suspended.release("login-late")
+            await store.finish()
+            #expect(cancelled.value == ["login-late"])
+        }
+    }
+
+    @Test("dismissing the sheet before auth.login answers still cancels that login")
+    func sheetDismissedBeforeLoginIDCancelsLate() async {
+        let cancelled = LockIsolated<[String]>([])
+        let suspended = suspendedLogin()
+        let store = TestStore(
+            initialState: AppFeature.State(daemonStatus: .connected, isSignedIn: false)
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.daemonClient.authLogin = suspended.login
+            $0.daemonClient.authCancel = { id in
+                cancelled.withValue { $0.append(id) }
+                return true
+            }
+        }
+        store.exhaustivity = .off
+        await store.send(.authStatusReceived(stubNoCredentialStatus))
+        await store.send(.login(.presented(.signInButtonTapped(.anthropic))))
+        await store.send(.login(.dismiss))
+        suspended.release("login-late")
+        await store.finish()
+        #expect(cancelled.value == ["login-late"])
+    }
+
+    @Test("Accounts Sign In takes over an idle chooser but never a live OAuth attempt")
+    func accountsSignInTakesOverIdleChooser() async {
+        let requested = LockIsolated<[String]>([])
+        let store = TestStore(
+            initialState: AppFeature.State(
+                daemonStatus: .connected,
+                isSignedIn: false,
+                login: LoginFeature.State(),
+                loginHost: .main
+            )
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.daemonClient.authLogin = { providerID, _ in
+                requested.withValue { $0.append(providerID) }
+                return "login-1"
+            }
+        }
+        store.exhaustivity = .off
+
+        await store.send(.accounts(.signInButtonTapped(.openai)))
+        await store.finish()
+        await store.skipReceivedActions()
+        #expect(store.state.loginHost == .settings)
+        #expect(store.state.login?.loginID == "login-1")
+        #expect(requested.value == ["openai"])
+
+        // A second tap while that attempt is live changes nothing.
+        await store.send(.accounts(.signInButtonTapped(.anthropic)))
+        await store.finish()
+        await store.skipReceivedActions()
+        #expect(requested.value == ["openai"])
+        #expect(store.state.login?.provider == .openai)
+    }
+
+    @Test("a reconnect returns an interrupted sign-in to a retryable chooser")
+    func reconnectResetsInterruptedLogin() async {
+        var login = LoginFeature.State()
+        login.provider = .openai
+        login.screen = .oauthInProgress
+        login.loginID = "dead-login"
+        login.oauthURL = "https://example.com/auth"
+        let store = TestStore(
+            initialState: AppFeature.State(daemonStatus: .connected, isSignedIn: false, login: login)
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.daemonClient.hello = { stubHello }
+            $0.daemonClient.botsList = { [] }
+            $0.daemonClient.authStatus = { stubNoCredentialStatus }
+        }
+        store.exhaustivity = .off
+
+        await store.send(.daemonEvent(.connectionChanged(.reconnected)))
+        await store.skipReceivedActions()
+        let reset = store.state.login
+        #expect(reset?.screen == .chooser)
+        #expect(reset?.loginID == nil)
+        #expect(reset?.oauthURL == nil)
+        #expect(reset?.errorMessage == "Sign-in was interrupted. Try again.")
+        #expect(reset?.isIdleChooser == true)
+    }
+
+    @Test("a late auth.status reply cannot undo a newer auth.changed")
+    func lateAuthStatusIsDiscarded() async {
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let old = bothSignedIn(active: "anthropic")
+        let new = bothSignedIn(active: "openai")
+        let store = TestStore(
+            initialState: AppFeature.State(
+                daemonStatus: .connected,
+                isSignedIn: true,
+                accounts: accounts(for: old)
+            )
+        ) {
+            AppFeature()
+        } withDependencies: {
+            // The daemon answers with the old snapshot, but only after the new event.
+            $0.daemonClient.authStatus = {
+                for await _ in gate { break }
+                return old
+            }
+            $0.daemonClient.hello = { stubHello }
+            $0.daemonClient.botsList = { [] }
+        }
+        store.exhaustivity = .off
+
+        await store.send(.daemonEvent(.connectionChanged(.reconnected)))
+        await store.send(.daemonEvent(.authChanged(new)))
+        #expect(store.state.accounts.activeProvider == .openai)
+        release.yield()
+        await store.finish()
+        await store.skipReceivedActions()
+        #expect(store.state.accounts.activeProvider == .openai)
+    }
+
+    @Test("a late auth.status for an auth_required check is discarded and the decision uses current state")
+    func lateAuthRequiredCheckUsesCurrentState() async {
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let old = bothSignedIn(active: "anthropic")
+        let new = bothSignedIn(active: "openai")
+        let store = TestStore(
+            initialState: AppFeature.State(
+                daemonStatus: .connected,
+                isSignedIn: true,
+                accounts: accounts(for: old)
+            )
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.daemonClient.authStatus = {
+                for await _ in gate { break }
+                return old
+            }
+        }
+        store.exhaustivity = .off
+
+        // Claude (cached as active) fails; the check's reply is held.
+        await store.send(.daemonEvent(.botError(botID: "9", code: "auth_required", message: "x", background: false, providerID: "anthropic")))
+        await store.send(.daemonEvent(.authChanged(new)))
+        release.yield()
+        await store.finish()
+        await store.skipReceivedActions()
+        // The stale snapshot would have kept Claude active and opened its sheet.
+        #expect(store.state.accounts.activeProvider == .openai)
+        #expect(store.state.login == nil)
+        #expect(store.state.isSignedIn)
+    }
+
+    private func interruptedLoginState(provider: AuthProvider) -> AppFeature.State {
+        var login = LoginFeature.State()
+        login.provider = provider
+        login.screen = .oauthInProgress
+        login.loginID = "dead-login"
+        return AppFeature.State(daemonStatus: .connected, isSignedIn: false, login: login)
+    }
+
+    @Test("after a reconnect, an interrupted sign-in that actually succeeded dismisses the sheet")
+    func reconnectDismissesSucceededLogin() async {
+        let signedIn = AuthStatusResult(
+            providers: [
+                ProviderStatus(providerID: "anthropic", type: nil, source: nil),
+                ProviderStatus(providerID: "openai", type: "oauth", source: "stored"),
+            ],
+            activeProvider: "openai"
+        )
+        let store = TestStore(initialState: interruptedLoginState(provider: .openai)) {
+            AppFeature()
+        } withDependencies: {
+            $0.daemonClient.hello = { stubHello }
+            $0.daemonClient.botsList = { [] }
+            $0.daemonClient.authStatus = { signedIn }
+        }
+        store.exhaustivity = .off
+
+        await store.send(.daemonEvent(.connectionChanged(.reconnected)))
+        await store.skipReceivedActions()
+        #expect(store.state.login == nil)
+        #expect(store.state.isSignedIn)
+    }
+
+    @Test("after a reconnect, an interrupted sign-in that did not succeed stays a retryable chooser")
+    func reconnectKeepsFailedLoginRetryable() async {
+        // Claude is signed in, but the interrupted attempt was for ChatGPT.
+        let status = AuthStatusResult(
+            providers: [
+                ProviderStatus(providerID: "anthropic", type: "oauth", source: "stored"),
+                ProviderStatus(providerID: "openai", type: nil, source: nil),
+            ],
+            activeProvider: "anthropic"
+        )
+        let store = TestStore(initialState: interruptedLoginState(provider: .openai)) {
+            AppFeature()
+        } withDependencies: {
+            $0.daemonClient.hello = { stubHello }
+            $0.daemonClient.botsList = { [] }
+            $0.daemonClient.authStatus = { status }
+        }
+        store.exhaustivity = .off
+
+        await store.send(.daemonEvent(.connectionChanged(.reconnected)))
+        await store.skipReceivedActions()
+        #expect(store.state.login?.isIdleChooser == true)
+        #expect(store.state.login?.errorMessage == "Sign-in was interrupted. Try again.")
+    }
+
+    @Test("a reconnect resets a loaded Connectors pane: pending sign-in cleared, rows replaced")
+    func reconnectResetsConnectors() async {
+        var connectors = ConnectorsFeature.State()
+        connectors.connectors = [Connector(id: "sentry", name: "Sentry", status: .connecting)]
+        connectors.signingInID = "sentry"
+        connectors.actionErrors["notion"] = "old error"
+        let store = TestStore(
+            initialState: AppFeature.State(daemonStatus: .connected, isSignedIn: true, connectors: connectors)
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.daemonClient.hello = { stubHello }
+            $0.daemonClient.botsList = { [] }
+            $0.daemonClient.authStatus = { stubAuthStatus }
+            $0.daemonClient.connectorsList = {
+                [Connector(id: "sentry", name: "Sentry", status: .signedOut)]
+            }
+        }
+        store.exhaustivity = .off
+
+        await store.send(.daemonEvent(.connectionChanged(.reconnected)))
+        await store.skipReceivedActions()
+        #expect(store.state.connectors.signingInID == nil)
+        #expect(store.state.connectors.actionErrors.isEmpty)
+        #expect(store.state.connectors.connectors[id: "sentry"]?.status == .signedOut)
+    }
+
+    @Test("closing Settings while signed in just cancels the sign-in")
+    func settingsClosedSignedIn() async {
+        var login = LoginFeature.State()
+        login.loginID = "login-1"
+        let store = TestStore(
+            initialState: AppFeature.State(
+                daemonStatus: .connected,
+                isSignedIn: true,
+                login: login,
+                loginHost: .settings
+            )
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.daemonClient.authCancel = { _ in true }
+        }
+        await store.send(.settingsClosed) {
+            $0.login = nil
+            $0.loginHost = .main
+        }
+    }
+
+    @Test("closing Settings with no login, or a main-hosted one, does nothing")
+    func settingsClosedIgnored() async {
+        let none = TestStore(initialState: AppFeature.State(daemonStatus: .connected)) { AppFeature() }
+        await none.send(.settingsClosed)
+
+        let main = TestStore(
+            initialState: AppFeature.State(daemonStatus: .connected, isSignedIn: false, login: LoginFeature.State())
+        ) { AppFeature() }
+        await main.send(.settingsClosed)
+    }
+
+    @Test("auth.failed with a code reaches the sheet; the daemon's message is shown")
+    func authFailedCodeReachesSheet() async {
+        var login = LoginFeature.State()
+        login.screen = .oauthInProgress
+        login.loginID = "login-1"
+        let store = TestStore(
+            initialState: AppFeature.State(daemonStatus: .connected, login: login)
+        ) {
+            AppFeature()
+        }
+        let message = "ChatGPT sign-in worked, but GPT-6.2 Sol isn't available for this account."
+        await store.send(.daemonEvent(.authFailed(loginID: "login-1", message: message, code: "model_unavailable")))
+        await store.receive(\.login.presented.loginFailed) {
+            $0.login?.screen = .chooser
+            $0.login?.loginID = nil
+            $0.login?.errorMessage = message
+        }
+    }
+
+    @Test("a daemon reconnect re-reads auth.status")
+    func reconnectRereadsAuthStatus() async {
+        let both = bothSignedIn(active: "openai")
+        let store = TestStore(initialState: AppFeature.State(daemonStatus: .connected)) {
+            AppFeature()
+        } withDependencies: {
+            $0.daemonClient.hello = { stubHello }
+            $0.daemonClient.botsList = { [] }
+            $0.daemonClient.authStatus = { both }
+        }
+        store.exhaustivity = .off
+
+        await store.send(.daemonEvent(.connectionChanged(.reconnected)))
+        await store.skipReceivedActions()
+        #expect(store.state.accounts.activeProvider == .openai)
+        #expect(store.state.isSignedIn)
     }
 
     /// Gap (7): replaced withMainSerialExecutor with continuation-based control.
@@ -865,7 +1584,10 @@ struct AppFeatureTests {
         // Release auth — no credentials → login sheet presented.
         authCont.yield(stubNoCredentialStatus)
         authCont.finish()
-        await store.receive(\.authStatusReceived) { $0.login = LoginFeature.State() }
+        await store.receive(\.authStatusReceived) {
+            $0.login = LoginFeature.State()
+            $0.accounts = accounts(for: stubNoCredentialStatus)
+        }
 
         // Release bots.
         botsCont.yield([])
@@ -1424,6 +2146,7 @@ struct AppFeatureTests {
         } withDependencies: { [historyStream] in
             $0.daemonClient.hello = { for await v in helloStream { return v }; fatalError() }
             $0.daemonClient.botsList = { for await v in botsStream { return v }; fatalError() }
+            $0.daemonClient.authStatus = { throw DaemonError(code: "unused", message: "not under test") }
             $0.daemonClient.botsHistory = { _ in
                 for await v in historyStream { return v }
                 fatalError()
@@ -1483,40 +2206,35 @@ struct AppFeatureTests {
         #expect(cancelCalled.value)
     }
 
-    // MARK: - Connectors sheet
+    // MARK: - Settings: Connectors pane
 
-    @Test("Connectors menu item presents the sheet")
-    func connectorsMenuPresentsSheet() async {
+    @Test("Connectors menu item selects the Connectors pane")
+    func connectorsMenuSelectsPane() async {
         let store = TestStore(initialState: AppFeature.State(daemonStatus: .connected)) {
             AppFeature()
         }
-        await store.send(.connectorsMenuItemTapped) {
-            $0.connectors = ConnectorsFeature.State()
-        }
+        await store.send(.connectorsMenuItemTapped) { $0.$settingsPane.withLock { $0 = .connectors } }
+        #expect(store.state.settingsPane == .connectors)
     }
 
-    @Test("connector events are forwarded only while the sheet is presented")
-    func connectorEventsForwardedWhilePresented() async {
+    @Test("the selected Settings pane is remembered")
+    func settingsPaneIsRestored() async {
+        let store = TestStore(initialState: AppFeature.State(daemonStatus: .connected)) {
+            AppFeature()
+        }
+        await store.send(.settingsPaneSelected(.connectors)) { $0.$settingsPane.withLock { $0 = .connectors } }
+        let restored = AppFeature.State(daemonStatus: .connected)
+        #expect(restored.settingsPane == .connectors)
+    }
+
+    @Test("connector events reach the always-present Connectors state")
+    func connectorEventsForwarded() async {
         let opened = LockIsolated<[URL]>([])
         let updated = Connector(id: "sentry", name: "Sentry", status: .connected)
 
-        // Not presented: events are dropped.
-        let closed = TestStore(initialState: AppFeature.State(daemonStatus: .connected)) {
-            AppFeature()
-        } withDependencies: {
-            $0.openURL = OpenURLEffect { url in
-                opened.withValue { $0.append(url) }
-                return true
-            }
-        }
-        await closed.send(.daemonEvent(.connectorSignInURL(connectorID: "sentry", url: "https://example.com/a")))
-        await closed.send(.daemonEvent(.connectorUpdated(updated)))
-        #expect(opened.value.isEmpty)
-
-        // Presented: updates and the URL reach the child.
         var connectors = ConnectorsFeature.State()
         connectors.signingInID = "sentry"
-        let open = TestStore(initialState: AppFeature.State(daemonStatus: .connected, connectors: connectors)) {
+        let store = TestStore(initialState: AppFeature.State(daemonStatus: .connected, connectors: connectors)) {
             AppFeature()
         } withDependencies: {
             $0.openURL = OpenURLEffect { url in
@@ -1524,16 +2242,34 @@ struct AppFeatureTests {
                 return true
             }
         }
-        await open.send(.daemonEvent(.connectorSignInURL(connectorID: "sentry", url: "https://example.com/a")))
-        await open.receive(\.connectors.presented.signInURLReceived)
-        await open.send(.daemonEvent(.connectorUpdated(updated)))
-        await open.receive(\.connectors.presented.connectorUpdated) {
-            $0.connectors?.connectors = [updated]
-            $0.connectors?.signingInID = nil
+        await store.send(.daemonEvent(.connectorSignInURL(connectorID: "sentry", url: "https://example.com/a")))
+        await store.receive(\.connectors.signInURLReceived)
+        await store.send(.daemonEvent(.connectorUpdated(updated)))
+        await store.receive(\.connectors.connectorUpdated) {
+            $0.connectors.connectors = [updated]
+            $0.connectors.signingInID = nil
         }
-        await open.finish()
+        await store.finish()
         #expect(opened.value.map(\.absoluteString) == ["https://example.com/a"])
     }
+
+    @Test("a sign-in URL for a sign-in not started in Settings opens nothing")
+    func strayConnectorURLIgnored() async {
+        let opened = LockIsolated<[URL]>([])
+        let store = TestStore(initialState: AppFeature.State(daemonStatus: .connected)) {
+            AppFeature()
+        } withDependencies: {
+            $0.openURL = OpenURLEffect { url in
+                opened.withValue { $0.append(url) }
+                return true
+            }
+        }
+        await store.send(.daemonEvent(.connectorSignInURL(connectorID: "sentry", url: "https://example.com/a")))
+        await store.receive(\.connectors.signInURLReceived)
+        await store.finish()
+        #expect(opened.value.isEmpty)
+    }
+
     // MARK: - Bot details sheet
 
     private func chatState(composerText: String = "") -> ChatFeature.State {
@@ -1814,6 +2550,7 @@ struct AppFeatureTests {
         } withDependencies: {
             $0.daemonClient.hello = { stubHello }
             $0.daemonClient.botsList = { stubBots }
+            $0.daemonClient.authStatus = { throw DaemonError(code: "unused", message: "not under test") }
             $0.daemonClient.routinesList = { _ in
                 listed.withValue { $0 += 1 }
                 return []

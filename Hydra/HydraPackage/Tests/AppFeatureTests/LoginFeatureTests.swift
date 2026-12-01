@@ -12,15 +12,20 @@ struct LoginFeatureTests {
 
     // MARK: - OAuth path
 
-    @Test("OAuth: sign-in starts login and emits loginID")
-    func oauthStartsLogin() async {
+    @Test("OAuth: each provider's button starts login for that provider", arguments: AuthProvider.allCases)
+    func oauthStartsLogin(provider: AuthProvider) async {
+        let requested = LockIsolated<[String]>([])
         let store = TestStore(initialState: LoginFeature.State()) {
             LoginFeature()
         } withDependencies: {
-            $0.daemonClient.authLogin = { _, _ in "login-uuid-1" }
+            $0.daemonClient.authLogin = { providerID, loginType in
+                requested.withValue { $0.append("\(providerID)/\(loginType ?? "")") }
+                return "login-uuid-1"
+            }
         }
 
-        await store.send(.signInWithClaudeButtonTapped) {
+        await store.send(.signInButtonTapped(provider)) {
+            $0.provider = provider
             $0.screen = .oauthInProgress
             $0.isLoading = true
             $0.isPendingLoginStart = true
@@ -31,6 +36,13 @@ struct LoginFeatureTests {
             $0.isLoading = false
             $0.isPendingLoginStart = false
         }
+        #expect(requested.value == ["\(provider.rawValue)/oauth"])
+    }
+
+    @Test("The sheet offers both providers, with the agreed plain-text labels")
+    func sheetOffersBothProviders() {
+        #expect(AuthProvider.allCases == [.anthropic, .openai])
+        #expect(AuthProvider.allCases.map(\.signInTitle) == ["Sign in with Claude", "Continue with ChatGPT"])
     }
 
     @Test("OAuth: auth.url event stores URL and opens browser automatically (gap 5)")
@@ -217,9 +229,31 @@ struct LoginFeatureTests {
             LoginFeature()
         }
 
-        await store.send(.loginFailed(loginID: "login-1", message: "Login cancelled")) {
-            $0.isLoading = false
-            $0.errorMessage = "Login cancelled"
+        await store.send(.loginFailed(
+            loginID: "login-1",
+            message: "Your ChatGPT plan doesn't allow signing in from other apps.",
+            code: "not_eligible"
+        )) {
+            // Back to the chooser, so either provider can be tried again.
+            $0.screen = .chooser
+            $0.loginID = nil
+            $0.errorMessage = "Your ChatGPT plan doesn't allow signing in from other apps."
+        }
+    }
+
+    @Test("OAuth: a cancelled login returns to the chooser without an error")
+    func oauthCancelledShowsNoError() async {
+        var initial = LoginFeature.State()
+        initial.screen = .oauthInProgress
+        initial.loginID = "login-1"
+
+        let store = TestStore(initialState: initial) {
+            LoginFeature()
+        }
+
+        await store.send(.loginFailed(loginID: "login-1", message: "Login cancelled", code: "cancelled")) {
+            $0.screen = .chooser
+            $0.loginID = nil
         }
     }
 
@@ -250,7 +284,8 @@ struct LoginFeatureTests {
         }
 
         // 1. Sign in tapped
-        await store.send(.signInWithClaudeButtonTapped) {
+        await store.send(.signInButtonTapped(.anthropic)) {
+            $0.provider = .anthropic
             $0.screen = .oauthInProgress
             $0.isLoading = true
             $0.isPendingLoginStart = true

@@ -36,6 +36,7 @@ import { CommitRouter } from "./commit-router.js";
 import type { CommitSink, ConversationCommit } from "./commit-router.js";
 import { CONNECTORS } from "./connectors.js";
 import { metaToBotInfo } from "./docs.js";
+import { providerName } from "./models.js";
 import { isBackgroundRequestId, runOriginOfRequestId } from "./markers.js";
 import { NO_REPLY } from "./system-prompt.js";
 import type { StoredBotMeta } from "./docs.js";
@@ -161,6 +162,28 @@ function classifyDetailAsAuth(detail: unknown): boolean | null {
   const status = d["status"] ?? d["statusCode"] ?? d["httpStatus"];
   if (status === 401 || status === 403) return true;
   return null;
+}
+
+/**
+ * ChatGPT plan errors, matched by OpenAI's error code in the failure text (a 403
+ * would otherwise read as an auth failure). Neutral messages only: no raw text,
+ * no retry through sign-in, no reset time. A 503 (usage unavailable) is transient
+ * and keeps the credentials.
+ */
+function classifyPlanError(detail: string): { code: string; message: string } | undefined {
+  if (detail.includes("subscription_sharing_user_not_eligible")) {
+    return { code: "not_eligible", message: "Your ChatGPT plan can't be used from other apps." };
+  }
+  if (detail.includes("subscription_sharing_usage_limit_exceeded")) {
+    return { code: "usage_limit", message: "You've reached your ChatGPT usage limit." };
+  }
+  if (detail.includes("subscription_sharing_usage_unavailable")) {
+    return {
+      code: "generation_failed",
+      message: "ChatGPT usage is temporarily unavailable. Try again.",
+    };
+  }
+  return undefined;
 }
 
 /**
@@ -378,6 +401,8 @@ export class BotWatcher {
   /** Newest entry at attach: older ones are history, reported by resync. */
   private baseline = 0;
   private seenFailure?: string;
+  /** The provider of a failed request appended in the frame being handled; cleared every frame. */
+  private lastErrorProvider?: string;
   private lastActivity = "idle";
   private readonly toolArgs = new Map<string, JsonObject>();
   /**
@@ -1010,6 +1035,10 @@ export class BotWatcher {
     //    They come from the insertion op, not the trimmed window.  Progress moves
     //    only past an entry once it is fully processed.
     const fresh = [...inserted].sort((a, b) => Number(a.id) - Number(b.id));
+    // Provider evidence of a failed request belongs to this frame only: an error
+    // entry an earlier frame saw (a retry that later succeeded) must not name the
+    // provider of a different failure.
+    this.lastErrorProvider = undefined;
     for (const entry of fresh) {
       const id = Number(entry.id);
       // A replayed entry (at or before the cursor) was already processed.
@@ -1027,6 +1056,7 @@ export class BotWatcher {
       await this.reportFailure(failure, value);
       if (this.stopped) return;
     }
+    this.lastErrorProvider = undefined;
 
     // 3. The successor run, or the end of the run.
     const run = live.run;
@@ -1185,7 +1215,11 @@ export class BotWatcher {
     const message = entry.model?.[0] as AssistantMessage | undefined;
     // A retry persists its failed attempt: the visible bubble (and its id) lives on
     // through that entry and is completed by the attempt that succeeds.
-    if (message?.stopReason === "aborted" || message?.stopReason === "error") return;
+    if (message?.stopReason === "aborted" || message?.stopReason === "error") {
+      // Remember which provider the failed request ran on: an auth failure names it.
+      if (message.stopReason === "error") this.lastErrorProvider = message.provider;
+      return;
+    }
     const useInflight = !recovered || evidence?.useInflight === true;
     const inflight = useInflight ? this.inflight : undefined;
     if (useInflight) this.inflight = undefined;
@@ -1317,9 +1351,19 @@ export class BotWatcher {
     // `detail` (secrets, URLs) is classified and never emitted.
     const isAuthError =
       (failure.reason === "model_error" || failure.reason === "faulted") &&
+      classifyPlanError(failure.detail ?? "") === undefined &&
       isTaskFailedAuthError(failure.detail ?? "");
-    const code = isAuthError ? "auth_required" : "generation_failed";
-    const message = isAuthError ? "Anthropic API key is missing or invalid." : "Generation failed.";
+    const planError = classifyPlanError(failure.detail ?? "");
+    const code = planError?.code ?? (isAuthError ? "auth_required" : "generation_failed");
+    const failedProvider = failure.reason === "model_error" ? this.lastErrorProvider : undefined;
+    this.lastErrorProvider = undefined;
+    const message =
+      planError?.message ??
+      (isAuthError
+        ? failedProvider
+          ? `${providerName(failedProvider)} sign-in has expired or is missing.`
+          : "Sign-in has expired or is missing."
+        : "Generation failed.");
     process.stderr.write(
       `[hydra-daemon] run failed (bot ${String(this.convId)}, code=${code}): ${failure.reason}\n`,
     );
@@ -1331,6 +1375,7 @@ export class BotWatcher {
       botId: String(this.convId),
       code,
       message,
+      ...(code === "auth_required" && failedProvider ? { providerId: failedProvider } : {}),
       ...(background === true ? { background: true } : {}),
     } satisfies BotErrorEvent);
     // The app idles on an error: one idle, through the ordinary transition (so a

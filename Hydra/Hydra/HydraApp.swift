@@ -102,6 +102,18 @@ struct HydraApp: App {
     var body: some Scene {
         mainWindowScene
         menuBarScene
+        settingsScene
+    }
+
+    // MARK: - Settings
+
+    /// Shares the app's single store, so Settings never starts a second daemon.
+    private var settingsScene: some Scene {
+        Settings {
+            if let store {
+                SettingsView(store: store)
+            }
+        }
     }
 
     // MARK: - Main window
@@ -130,10 +142,15 @@ struct HydraApp: App {
 
 private struct MenuBarContentView: View {
     @Environment(\.openWindow) var openWindow
+    @Environment(\.openSettings) var openSettings
 
     var body: some View {
         Button("Open Hydra") {
             openWindow(id: "main")
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        Button("Settings…") {
+            openSettings()
             NSApp.activate(ignoringOtherApps: true)
         }
         Divider()

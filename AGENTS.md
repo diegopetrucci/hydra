@@ -117,8 +117,18 @@ cd HydraPackage && swift test
 
 ## Manual checks
 
-- Sign in with Claude (OAuth); the sign-in sheet offers no API key option.
-- **OAuth select prompt**: The first OAuth step presents a "Browser login / Copy code login" selection. Tap one of the options; the browser URL should appear next.
+- Sign in with Claude (OAuth) from the sign-in sheet, which offers "Sign in with Claude" and "Continue with ChatGPT" and no API key option.
+- **ChatGPT sign-in (sheet)**: While signed out, choose "Continue with ChatGPT" in the sheet and finish the browser login. The sheet closes and new replies come from ChatGPT (gpt-6.2-sol).
+- **ChatGPT sign-in (Accounts)**: Open Settings → Accounts and tap Sign In on ChatGPT. The sign-in sheet appears over Settings, and after the login the row shows Signed in.
+- **Failed ChatGPT sign-in**: Sign in with an account that isn't eligible (no ChatGPT plan, or without gpt-6.2-sol). The sheet returns to the chooser with an error message, nothing is signed in, and you can try again or pick Claude. Cancelling the browser login instead returns to the chooser with no error.
+- **Last sign-in wins**: With no explicit pick, sign in to Claude and then ChatGPT. Accounts shows ChatGPT as active, and the next reply comes from ChatGPT.
+- **Switch provider**: With both signed in and a bot with history, pick the other provider under Active provider in Accounts. The next reply comes from it, and the chat continues. The picker is disabled for a provider that isn't signed in.
+- **A pick sticks**: Pick Claude, then sign out and back in to ChatGPT (or re-auth it). Claude stays active.
+- **Sign-out fallback**: With both signed in, sign out of the active provider. The other becomes active and bots reply from it. Sign out of the last one and the sign-in sheet appears.
+- **Env-key row**: Launch with `ANTHROPIC_API_KEY` set. The Claude row says "Signed in with a key from the environment" and its Sign Out is disabled.
+- **Settings**: Press ⌘, and choose "Settings…" from the menu bar item. Each opens Settings using the same single daemon, with Accounts as the first tab. It reopens on the pane you last viewed (Accounts on a first run).
+- **Close Settings mid-sign-in**: Start a ChatGPT sign-in from Accounts and close Settings before finishing. The sign-in is cancelled; reopening Settings shows ChatGPT Not signed in.
+- **OAuth select prompt (Claude only)**: The first Claude OAuth step presents a "Browser login / Copy code login" selection. Tap one of the options; the browser URL should appear next.
 - Ask a bot something that needs a web search.
 - A notification arrives in Notification Center while the app is in the background (send a message to a bot, switch to another app, wait for the reply).
 - **Chat open position and focus**: Open an existing long chat; the newest message is visible without scrolling and the message field is focused (typing goes straight in).
@@ -166,9 +176,9 @@ cd HydraPackage && swift test
 - **A routine can't save memory**: Ask for a routine that reminds you to "remember the standup notes". The routine run says it can't save memory outside a chat started by you, and no new entry appears in the sheet.
 - **Memory persistence**: Add a memory entry, then quit and relaunch the app. The entry is still listed in the details sheet.
 - **Memory limit**: Fill a bot's memory to 50 entries and ask for one more. The bot refuses and says memory is full; the sheet still lists 50 entries.
-- **Connectors**: Open the sidebar ellipsis menu → "Connectors…". For each connector (Sentry, Notion), tap Sign In; the browser opens, finish the sign-in, and the row shows Connected. Cancel a pending sign-in once and confirm the row returns to Not connected. Ask a bot to use the connector (e.g. "list my recent Sentry issues"), then tap Sign Out and confirm the row returns to Not connected.
-- **Swarmia, Amplitude and Granola**: Open Connectors…; all five rows (Sentry, Notion, Swarmia, Amplitude, Granola) show and the sheet doesn't crash. Sign in to Swarmia, Amplitude and Granola, then ask a bot a question that needs each.
-- **Connector not connected**: With Swarmia signed out, ask a bot a Swarmia question; it replies briefly that it isn't connected and points to ⋯ → Connectors….
+- **Connectors**: Open the sidebar ellipsis menu → "Connectors…" (it opens Settings → Connectors, and the menu has no Sign Out). For each connector (Sentry, Notion), tap Sign In; the browser opens, finish the sign-in, and the row shows Connected. Cancel a pending sign-in once and confirm the row returns to Not connected. Ask a bot to use the connector (e.g. "list my recent Sentry issues"), then tap Sign Out and confirm the row returns to Not connected.
+- **Swarmia, Amplitude and Granola**: Open Settings → Connectors; all five rows (Sentry, Notion, Swarmia, Amplitude, Granola) show and the pane doesn't crash. Sign in to Swarmia, Amplitude and Granola, then ask a bot a question that needs each.
+- **Connector not connected**: With Swarmia signed out, ask a bot a Swarmia question; it replies briefly that it isn't connected and points to ⋯ → Connectors… (Settings → Connectors).
 - **Chat header**: one centred pill with the avatar and the bot name (no repeated name); clicking it opens the bot details sheet.
 - **Sidebar row hit area**: Click anywhere in a sidebar row, including the empty space after the name or time; that bot is selected.
 - **New bot tip**: Sign in with no bots; a tip points at the + button and the detail view says "No Bots Yet" without mentioning the sidebar. Clicking + (or closing the tip) dismisses it for good. To see it again, launch with `-com.apple.TipKit.ResetDatastore 1`.

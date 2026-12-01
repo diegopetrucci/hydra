@@ -79,7 +79,7 @@ public struct ChatFeature {
 
         // Effects
         case _sendAccepted(clientMessageID: String)
-        case _sendRejected(clientMessageID: String)
+        case _sendRejected(clientMessageID: String, providerID: String?)
         case _sendFailed(clientMessageID: String, error: String)
         case _stopResponse(Bool)
 
@@ -106,8 +106,10 @@ public struct ChatFeature {
         case delegate(Delegate)
 
         public enum Delegate: Equatable {
-            /// Sent when `bots.send` returns `accepted: false` (auth_required).
-            case authRequired
+            /// Sent when `bots.send` is rejected with `auth_required`. `providerID` is the
+            /// provider the daemon names (`nil` if it named none); the app decides whether
+            /// the sign-in sheet is needed.
+            case authRequired(providerID: String?)
             /// The chat header's bot name was tapped: show this bot's details.
             case botDetailsRequested
             /// A "Messaged <bot>" row was tapped: open that bot's chat, exactly as a
@@ -245,11 +247,11 @@ public struct ChatFeature {
                 let client = daemonClient
                 return .run { send in
                     do {
-                        let accepted = try await client.botsSend(botID, text, clientMessageID)
-                        if accepted {
+                        let result = try await client.botsSend(botID, text, clientMessageID)
+                        if result.accepted {
                             await send(._sendAccepted(clientMessageID: clientMessageID))
                         } else {
-                            await send(._sendRejected(clientMessageID: clientMessageID))
+                            await send(._sendRejected(clientMessageID: clientMessageID, providerID: result.providerID))
                         }
                     } catch {
                         await send(._sendFailed(clientMessageID: clientMessageID, error: error.localizedDescription))
@@ -261,7 +263,7 @@ public struct ChatFeature {
                 state.lastUserClientMessageID = clientMessageID
                 return .none
 
-            case ._sendRejected(let clientMessageID):
+            case ._sendRejected(let clientMessageID, let providerID):
                 // Only the send still being awaited clears the status row: a late failure from
                 // an earlier send must not hide it for a newer one.
                 if state.awaitingReplyClientMessageID == clientMessageID {
@@ -271,7 +273,8 @@ public struct ChatFeature {
                     msg.kind = .failed(clientMessageID: clientMessageID, reason: "Authentication required")
                     state.messages[id: clientMessageID] = msg
                 }
-                return .send(.delegate(.authRequired))
+                // Only this send failed: another reply that is streaming is left alone.
+                return .send(.delegate(.authRequired(providerID: providerID)))
 
             case ._sendFailed(let clientMessageID, let error):
                 // Only the send still being awaited clears the status row: a late failure from
@@ -309,11 +312,11 @@ public struct ChatFeature {
                 let client = daemonClient
                 return .run { send in
                     do {
-                        let accepted = try await client.botsSend(botID, text, clientMessageID)
-                        if accepted {
+                        let result = try await client.botsSend(botID, text, clientMessageID)
+                        if result.accepted {
                             await send(._sendAccepted(clientMessageID: clientMessageID))
                         } else {
-                            await send(._sendRejected(clientMessageID: clientMessageID))
+                            await send(._sendRejected(clientMessageID: clientMessageID, providerID: result.providerID))
                         }
                     } catch {
                         await send(._sendFailed(clientMessageID: clientMessageID, error: error.localizedDescription))
@@ -354,11 +357,11 @@ public struct ChatFeature {
                 let client = daemonClient
                 return .run { send in
                     do {
-                        let accepted = try await client.botsSend(botID, text, newClientMessageID)
-                        if accepted {
+                        let result = try await client.botsSend(botID, text, newClientMessageID)
+                        if result.accepted {
                             await send(._sendAccepted(clientMessageID: newClientMessageID))
                         } else {
-                            await send(._sendRejected(clientMessageID: newClientMessageID))
+                            await send(._sendRejected(clientMessageID: newClientMessageID, providerID: result.providerID))
                         }
                     } catch {
                         await send(._sendFailed(clientMessageID: newClientMessageID, error: error.localizedDescription))
@@ -429,33 +432,28 @@ public struct ChatFeature {
                 state.isStreaming = false
                 state.activity = .idle
                 state.awaitingReplyClientMessageID = nil
-                if code == "auth_required" {
-                    // Remove any stale streaming bubble.
-                    state.messages.removeAll(where: { if case .streaming = $0.kind { return true }; return false })
-                    return .send(.delegate(.authRequired))
+                // Every failure, `auth_required` included, replaces a streaming bubble (if any) with an
+                // inline error. The app decides separately whether to show the sign-in sheet.
+                let streamingMsg = state.messages.first(where: { if case .streaming = $0.kind { return true }; return false })
+                let errorID = streamingMsg?.id ?? uuid().uuidString
+                // A background failure (routine run, CI wake, intro) has no human
+                // message to resend, so it offers no Retry. A person's turn keeps
+                // Retry even when the bot said something and called tools first:
+                // intermediate commentary is not the answer.
+                let retryClientMessageID = background ? nil : state.lastUserClientMessageID
+                let errorMsg = ChatMessage(
+                    id: errorID,
+                    role: "assistant",
+                    text: message,
+                    createdAt: now,
+                    kind: .botError(message: message, retryClientMessageID: retryClientMessageID)
+                )
+                if state.messages[id: errorID] != nil {
+                    state.messages[id: errorID] = errorMsg
                 } else {
-                    // generation_failed: replace streaming bubble (if any) with an inline error.
-                    let streamingMsg = state.messages.first(where: { if case .streaming = $0.kind { return true }; return false })
-                    let errorID = streamingMsg?.id ?? uuid().uuidString
-                    // A background failure (routine run, CI wake, intro) has no human
-                    // message to resend, so it offers no Retry. A person's turn keeps
-                    // Retry even when the bot said something and called tools first:
-                    // intermediate commentary is not the answer.
-                    let retryClientMessageID = background ? nil : state.lastUserClientMessageID
-                    let errorMsg = ChatMessage(
-                        id: errorID,
-                        role: "assistant",
-                        text: message,
-                        createdAt: now,
-                        kind: .botError(message: message, retryClientMessageID: retryClientMessageID)
-                    )
-                    if state.messages[id: errorID] != nil {
-                        state.messages[id: errorID] = errorMsg
-                    } else {
-                        state.messages.append(errorMsg)
-                    }
-                    return .none
+                    state.messages.append(errorMsg)
                 }
+                return .none
 
             case .reconnected:
                 // Clear transient state from an interrupted generation.

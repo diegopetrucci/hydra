@@ -22,6 +22,10 @@ public struct LoginFeature {
         public var screen: Screen = .chooser
 
         // OAuth
+        /// The provider the current login is for; `nil` before one is chosen.
+        public var provider: AuthProvider?
+        /// The provider whose OAuth attempt a daemon reconnect cut short.
+        public var interruptedProvider: AuthProvider?
         public var loginID: String?
         /// True while `auth.login` is still in flight (no loginID yet).
         /// Prevents stale auth events from a previous session being accepted as wildcards.
@@ -45,6 +49,28 @@ public struct LoginFeature {
         public var isCompleted: Bool = false
 
         public init() {}
+
+        /// An idle chooser: nothing started and nothing running.
+        public var isIdleChooser: Bool {
+            screen == .chooser && loginID == nil && !isPendingLoginStart
+        }
+
+        /// Forgets a finished or lost login, keeping the chooser's error line.
+        mutating func resetToChooser() {
+            screen = .chooser
+            loginID = nil
+            isPendingLoginStart = false
+            shouldCancelOnStart = false
+            isLoading = false
+            oauthURL = nil
+            oauthInstructions = nil
+            pendingPromptID = nil
+            pendingPromptMessage = nil
+            pendingPromptKind = nil
+            pendingPromptPlaceholder = nil
+            pendingOptions = nil
+            promptResponse = ""
+        }
     }
 
     // MARK: - Action
@@ -53,7 +79,7 @@ public struct LoginFeature {
         case binding(BindingAction<State>)
 
         // User intent
-        case signInWithClaudeButtonTapped
+        case signInButtonTapped(AuthProvider)
         case openInBrowserButtonTapped
         case submitPromptButtonTapped
         case cancelButtonTapped
@@ -62,10 +88,14 @@ public struct LoginFeature {
         case authURLReceived(loginID: String, url: String, instructions: String?)
         case promptReceived(loginID: String, promptID: String, kind: String, message: String, placeholder: String?, options: [AuthPromptOption]?)
         case completed(loginID: String, providerID: String)
-        case loginFailed(loginID: String, message: String)
+        case loginFailed(loginID: String, message: String, code: String? = nil)
 
         // OAuth select-prompt option tapped
         case selectOptionTapped(id: String)
+
+        /// The daemon restarted: this login's id, URL and prompts belonged to the old
+        /// process, so go back to a chooser that can start again.
+        case daemonReconnected
 
         // Effects
         case _loginStarted(loginID: String)
@@ -105,7 +135,9 @@ public struct LoginFeature {
 
             // MARK: OAuth
 
-            case .signInWithClaudeButtonTapped:
+            case .signInButtonTapped(let provider):
+                state.provider = provider
+                state.interruptedProvider = nil
                 state.screen = .oauthInProgress
                 state.isLoading = true
                 state.isPendingLoginStart = true
@@ -113,8 +145,21 @@ public struct LoginFeature {
                 let client = daemonClient
                 return .run { send in
                     do {
-                        let loginID = try await client.authLogin("anthropic", "oauth")
-                        await send(._loginStarted(loginID: loginID))
+                        let loginID = try await client.authLogin(provider.rawValue, "oauth")
+                        // The effect is cancelled when its sheet goes away (Settings closed, the
+                        // sheet dismissed). The daemon is already logging in, so a login whose id
+                        // cannot be delivered must still be cancelled. `send` drops its action
+                        // when the task is cancelled, so the check and the send happen in one
+                        // main-actor turn with no suspension between them: a cancellation cannot
+                        // slip in after the check and swallow the id unnoticed.
+                        let delivered = await MainActor.run {
+                            guard !Task.isCancelled else { return false }
+                            send(._loginStarted(loginID: loginID))
+                            return true
+                        }
+                        if !delivered {
+                            _ = try? await client.authCancel(loginID)
+                        }
                     } catch {
                         await send(._loginStartFailed(error.localizedDescription))
                     }
@@ -254,11 +299,23 @@ public struct LoginFeature {
                     await dismiss()
                 }
 
-            case .loginFailed(let loginID, let message):
+            case .loginFailed(let loginID, let message, let code):
                 // Ignore when no login is in progress: loginID must be known OR a start is pending.
                 guard state.loginID == loginID || (state.loginID == nil && state.isPendingLoginStart) else { return .none }
-                state.isLoading = false
-                state.errorMessage = message
+                // The login is over: go back to the chooser, so a failure (a plan that
+                // isn't eligible, a model the account lacks) can be answered by trying
+                // either provider again. A cancellation is not an error to show.
+                state.resetToChooser()
+                state.errorMessage = code == "cancelled" ? nil : message
+                return .none
+
+            case .daemonReconnected:
+                guard state.screen == .oauthInProgress || state.loginID != nil || state.isPendingLoginStart else {
+                    return .none
+                }
+                state.interruptedProvider = state.provider
+                state.resetToChooser()
+                state.errorMessage = "Sign-in was interrupted. Try again."
                 return .none
 
             case .delegate:
@@ -306,15 +363,17 @@ public struct LoginFeatureView: View {
                 .font(.system(size: 48))
                 .foregroundStyle(.blue)
 
-            Text("Sign in to use Claude")
+            Text("Sign in to chat with your bots")
                 .font(.headline)
 
             VStack(spacing: 10) {
-                Button("Sign in with Claude") {
-                    store.send(.signInWithClaudeButtonTapped)
+                ForEach(AuthProvider.allCases) { provider in
+                    Button(provider.signInTitle) {
+                        store.send(.signInButtonTapped(provider))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
             }
 
             if let error = store.errorMessage {

@@ -14,8 +14,6 @@ public struct NewBotFeature {
     public struct State: Equatable {
         public var name: String = ""
         public var instructions: String = ""
-        public var selectedModel: String = ""
-        public var availableModels: [ModelDescriptor] = []
         public var isLoading: Bool = false
         public var nameError: String?
         public var errorMessage: String?
@@ -27,9 +25,6 @@ public struct NewBotFeature {
 
     public enum Action: BindableAction {
         case binding(BindingAction<State>)
-        case task
-        case modelsLoaded([ModelDescriptor])
-        case modelsLoadFailed(String)
         case createButtonTapped
         case _createResponse(Result<Bot, any Error>)
         case cancelButtonTapped
@@ -59,31 +54,6 @@ public struct NewBotFeature {
             case .binding:
                 return .none
 
-            case .task:
-                let client = daemonClient
-                return .run { send in
-                    do {
-                        let models = try await client.modelsList()
-                        await send(.modelsLoaded(models))
-                    } catch {
-                        await send(.modelsLoadFailed(error.localizedDescription))
-                    }
-                }
-
-            case .modelsLoaded(let models):
-                state.availableModels = models
-                if state.selectedModel.isEmpty {
-                    let defaultModel = models.first(where: { $0.default }) ?? models.first
-                    if let m = defaultModel {
-                        state.selectedModel = "\(m.provider)/\(m.modelID)"
-                    }
-                }
-                return .none
-
-            case .modelsLoadFailed(let message):
-                state.errorMessage = message
-                return .none
-
             case .createButtonTapped:
                 let name = state.name.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !name.isEmpty else {
@@ -93,12 +63,12 @@ public struct NewBotFeature {
                 state.nameError = nil
                 state.errorMessage = nil
                 state.isLoading = true
-                let model: String? = state.selectedModel.isEmpty ? nil : state.selectedModel
                 let instructions = state.instructions
                 let client = daemonClient
                 return .run { send in
                     do {
-                        let bot = try await client.botsCreate(name, instructions, model)
+                        // The daemon creates every bot on the active provider's model.
+                        let bot = try await client.botsCreate(name, instructions, nil)
                         await send(._createResponse(.success(bot)))
                     } catch {
                         await send(._createResponse(.failure(error)))
@@ -152,17 +122,6 @@ public struct NewBotFeatureView: View {
                         .frame(minHeight: 80)
                 }
 
-                if store.availableModels.count > 1 {
-                    Section("Model") {
-                        Picker("Model", selection: $store.selectedModel) {
-                            ForEach(store.availableModels, id: \.modelID) { model in
-                                Text(model.name).tag("\(model.provider)/\(model.modelID)")
-                            }
-                        }
-                        .pickerStyle(.menu)
-                    }
-                }
-
                 if let error = store.errorMessage {
                     Section {
                         Text(error)
@@ -186,7 +145,6 @@ public struct NewBotFeatureView: View {
                     }
                 }
             }
-            .task { await store.send(.task).finish() }
         }
     }
 }

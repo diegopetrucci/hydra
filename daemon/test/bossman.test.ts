@@ -446,7 +446,7 @@ describe("BOSSMAN's intro on the first sign-in", () => {
       const login = await core.handleRequest({
         id: "l1",
         type: "auth.login",
-        providerId: "anthropic",
+        providerId: TEST_BOT_MODEL.provider,
       });
       expect(login).toMatchObject({ type: "result" });
 

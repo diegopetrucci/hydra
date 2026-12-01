@@ -16,11 +16,14 @@ public struct ConnectorsFeature {
         public var isLoading: Bool = false
         /// Set when `connectors.list` fails.
         public var loadErrorMessage: String?
-        /// The connector whose sign-in was started from this sheet. Only a
+        /// The connector whose sign-in was started from Settings. Only a
         /// `connector.signInUrl` for this connector opens the browser.
         public var signingInID: String?
         /// Per-connector errors from failed sign-in / sign-out requests.
         public var actionErrors: [String: String] = [:]
+        /// Connectors that reported an update while a list request was in flight; the list
+        /// answer is older than those, so it must not replace them.
+        public var updatedWhileLoading: Set<String> = []
 
         public init() {}
     }
@@ -30,10 +33,12 @@ public struct ConnectorsFeature {
     public enum Action {
         // User intent
         case onAppear
+        /// The daemon restarted: whatever was pending died with it, so start over from
+        /// the new daemon's list.
+        case reconnected
         case signInButtonTapped(id: String)
         case cancelButtonTapped(id: String)
         case signOutButtonTapped(id: String)
-        case doneButtonTapped
 
         // Daemon events forwarded from AppFeature
         case signInURLReceived(connectorID: String, url: String)
@@ -50,7 +55,6 @@ public struct ConnectorsFeature {
 
     @Dependency(\.daemonClient) var daemonClient
     @Dependency(\.openURL) var openURL
-    @Dependency(\.dismiss) var dismiss
 
     // MARK: - Init
 
@@ -62,27 +66,27 @@ public struct ConnectorsFeature {
         Reduce { state, action in
             switch action {
 
+            case .reconnected:
+                state.signingInID = nil
+                state.actionErrors = [:]
+                return reload(&state)
+
             case .onAppear:
-                state.isLoading = true
-                state.loadErrorMessage = nil
-                return .run { [daemonClient] send in
-                    do {
-                        await send(._loaded(try await daemonClient.connectorsList()))
-                    } catch {
-                        await send(._loadFailed(error.localizedDescription))
-                    }
-                }
+                return reload(&state)
 
             case ._loaded(let connectors):
                 state.isLoading = false
-                // Merge so events that arrived while loading are not clobbered by a stale list.
-                for connector in connectors where state.connectors[id: connector.id] == nil {
-                    state.connectors.append(connector)
+                // The list replaces what is shown, except rows an event updated while it was
+                // in flight: those are newer than the list.
+                for connector in connectors where !state.updatedWhileLoading.contains(connector.id) {
+                    state.connectors[id: connector.id] = connector
                 }
+                state.updatedWhileLoading = []
                 return .none
 
             case ._loadFailed(let message):
                 state.isLoading = false
+                state.updatedWhileLoading = []
                 state.loadErrorMessage = message
                 return .none
 
@@ -119,17 +123,15 @@ public struct ConnectorsFeature {
                 state.actionErrors[id] = message
                 return .none
 
-            case .doneButtonTapped:
-                return .run { [dismiss] _ in await dismiss() }
-
             case .signInURLReceived(let connectorID, let url):
-                // Ignore stray events: only a sign-in started from this sheet opens the browser.
+                // Ignore stray events: only a sign-in started from Settings opens the browser.
                 guard state.signingInID == connectorID,
                       let url = URL(string: url),
                       url.scheme == "https" || url.scheme == "http" else { return .none }
                 return .run { [openURL] _ in await openURL(url) }
 
             case .connectorUpdated(let connector):
+                if state.isLoading { state.updatedWhileLoading.insert(connector.id) }
                 state.connectors[id: connector.id] = connector
                 if connector.status != .connecting, state.signingInID == connector.id {
                     state.signingInID = nil
@@ -143,6 +145,19 @@ public struct ConnectorsFeature {
     }
 
     // MARK: - Helpers
+
+    private func reload(_ state: inout State) -> Effect<Action> {
+        state.isLoading = true
+        state.loadErrorMessage = nil
+        state.updatedWhileLoading = []
+        return .run { [daemonClient] send in
+            do {
+                await send(._loaded(try await daemonClient.connectorsList()))
+            } catch {
+                await send(._loadFailed(error.localizedDescription))
+            }
+        }
+    }
 
     /// Friendly text for daemon error codes; otherwise the daemon's own message.
     static func message(for error: Error) -> String {
@@ -168,17 +183,9 @@ public struct ConnectorsFeatureView: View {
     }
 
     public var body: some View {
-        NavigationStack {
-            content
-                .navigationTitle("Connectors")
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Done") { store.send(.doneButtonTapped) }
-                    }
-                }
-        }
-        .frame(minWidth: 420, minHeight: 280)
-        .task { store.send(.onAppear) }
+        content
+            .frame(minWidth: 420, minHeight: 280)
+            .task { store.send(.onAppear) }
     }
 
     @ViewBuilder
@@ -205,7 +212,7 @@ public struct ConnectorsFeatureView: View {
     }
 
     private func row(_ connector: Connector) -> some View {
-        // A sign-in started from this sheet. A `connecting` status without it is the
+        // A sign-in started from Settings. A `connecting` status without it is the
         // daemon's own background reconnect, which must not offer Cancel.
         let isSigningIn = store.signingInID == connector.id
         let isReconnecting = connector.status == .connecting && !isSigningIn
