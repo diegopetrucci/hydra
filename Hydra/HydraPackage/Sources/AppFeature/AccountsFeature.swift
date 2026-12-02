@@ -102,6 +102,8 @@ public struct AccountsFeature {
         public enum Delegate: Equatable {
             /// Ask the app to run its sign-in flow for this provider.
             case signInRequested(AuthProvider)
+            /// Ask the app to re-read `auth.status` (an older daemon sends no `auth.changed`).
+            case statusRefreshRequested
         }
     }
 
@@ -139,9 +141,10 @@ public struct AccountsFeature {
                 }
 
             case ._signOutFinished(let provider):
-                // `auth.changed` owns the account state; a reply only clears the pending UI.
+                // `auth.changed` owns the account state; a reply clears the pending UI and
+                // asks for an epoch-guarded re-read, for a daemon that sends no `auth.changed`.
                 state.signingOut.remove(provider)
-                return .none
+                return .send(.delegate(.statusRefreshRequested))
 
             case ._signOutFailed(let provider, let message):
                 state.signingOut.remove(provider)

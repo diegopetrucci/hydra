@@ -154,6 +154,7 @@ export class Accounts {
       // credential rollback restores is the one actually replaced.
       let captured = false;
       let previous: Credential | undefined;
+      let snapshot: AccountSnapshot;
       try {
         await this.credentials.modify(providerId, async (current) => {
           if (hooks.claim && !hooks.claim()) return undefined;
@@ -163,12 +164,14 @@ export class Accounts {
         });
         if (!captured) return false;
         await this.apply({ kind: "signedIn", providerId });
+        // Built before completion is declared: a failing read rolls the sign-in back.
+        snapshot = await this.snapshotNow();
       } catch (e: unknown) {
         if (captured) await this.rollback(providerId, previous, previousState);
         throw e;
       }
       hooks.completed?.();
-      this.host?.changed(await this.snapshotNow());
+      this.host?.changed(snapshot);
       return true;
     });
   }
@@ -216,9 +219,21 @@ export class Accounts {
   /** Sign out; resolves with the new active provider and how many bots moved. */
   logout(providerId: string): Promise<AccountChange> {
     return this.queue.run(async () => {
-      await this.credentials.delete(providerId);
-      const moved = await this.apply({ kind: "signedOut", providerId });
-      return this.announce(moved);
+      const previousState = this.state;
+      let previous: Credential | undefined;
+      await this.credentials.modify(providerId, async (current) => {
+        previous = current;
+        return undefined;
+      });
+      try {
+        await this.credentials.delete(providerId);
+        const moved = await this.apply({ kind: "signedOut", providerId });
+        return await this.announce(moved);
+      } catch (e: unknown) {
+        // A failed sign-out changes nothing: the credential and state come back.
+        await this.rollback(providerId, previous, previousState);
+        throw e;
+      }
     });
   }
 

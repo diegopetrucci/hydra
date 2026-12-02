@@ -433,6 +433,7 @@ describe("startup", () => {
     // A bot drifted back onto B while the daemon was down; the stored pick says A.
     const drifted = await seed(harness, TEST_BOT_MODEL_2, "Drifted");
     const second = await setup({ stateDir, harness, models: made, credentials });
+    toClose.push(() => harness.close(ctx));
     expect((await second.req("auth.status")).result.activeProvider).toBe(A);
     expect(await agentOf(harness, bot)).toBe(ON_A);
     expect(await agentOf(harness, drifted)).toBe(ON_A);
@@ -458,6 +459,7 @@ describe("startup", () => {
     );
     const bot = await seed(harness, TEST_BOT_MODEL_2, "Stranded");
     const fx = await setup({ stateDir, harness, models: made, credentials });
+    toClose.push(() => harness.close(ctx));
     expect((await fx.req("auth.status")).result.activeProvider).toBe(A);
     expect(await agentOf(harness, bot)).toBe(ON_A);
   });
@@ -476,10 +478,12 @@ describe("startup", () => {
       "Stale",
     );
     const fx = await setup({ harness, models: made });
+    toClose.push(() => harness.close(ctx));
     expect((await fx.req("auth.status")).result.activeProvider).toBeNull();
-    // The reasoning level of the pinned bot's model was never set on its agent, so
-    // only the provider matters here.
-    expect((await agentOf(harness, pinned)).startsWith(`${B}/`)).toBe(true);
+    // The reasoning level was never set on the fixture's agent, so only provider and model are pinned.
+    expect(await agentOf(harness, pinned)).toMatch(
+      new RegExp(`^${B}/${TEST_BOT_MODEL_2.modelId}@`),
+    );
     expect(await agentOf(harness, stale)).toBe(ON_A);
   });
 
@@ -499,6 +503,7 @@ describe("startup", () => {
     toClose.pop();
     const commit = vi.spyOn(harness, "commit");
     await setup({ stateDir, harness, models: made, credentials });
+    toClose.push(() => harness.close(ctx));
     expect(commit).not.toHaveBeenCalled();
   });
 });
@@ -531,6 +536,8 @@ describe("login and credentials", () => {
     const fx = await setup();
     await fx.signIn(B);
     const names = fx.events.map((e) => e.event);
+    expect(names).toContain("auth.completed");
+    expect(names).toContain("auth.changed");
     expect(names.indexOf("auth.completed")).toBeLessThan(names.indexOf("auth.changed"));
     const changed = fx.events.find((e) => e.event === "auth.changed");
     expect(changed).toMatchObject({ providers: expect.any(Array), activeProvider: B });
@@ -544,12 +551,21 @@ describe("login and credentials", () => {
     const stderr = captureStderr();
     const fx = await setup();
     await fx.createBot("One");
+    const replies = [
+      await fx.req("auth.login", { providerId: A }),
+      await fx.req("auth.login", { providerId: B }),
+    ];
     await fx.signIn(A);
     await fx.signIn(B);
-    await fx.req("auth.setActiveProvider", { providerId: A });
-    await fx.req("auth.logout", { providerId: A });
+    replies.push(
+      await fx.req("auth.setActiveProvider", { providerId: A }),
+      await fx.req("auth.logout", { providerId: A }),
+    );
     const everything =
-      stderr() + JSON.stringify(fx.events) + JSON.stringify(await fx.req("auth.status"));
+      stderr() +
+      JSON.stringify(fx.events) +
+      JSON.stringify(replies) +
+      JSON.stringify(await fx.req("auth.status"));
     expect(everything).not.toContain(SECRET);
     expect(everything).not.toContain("SENTINEL_REFRESH_TOKEN");
   });
@@ -1192,5 +1208,74 @@ describe("bots.create", () => {
     await fx.signIn(B);
     release();
     expect((await creating).result.model).toBe(`${B}/${TEST_BOT_MODEL_2.modelId}`);
+  });
+});
+
+describe("review regressions", () => {
+  it("a snapshot that cannot be read rolls the sign-in back before auth.completed", async () => {
+    const fx = await setup();
+    await fx.createBot("One");
+    fx.core["accounts"]["snapshotNow"] = async () => {
+      throw new Error("store read failed");
+    };
+    fx.events.length = 0;
+    await fx.req("auth.login", { providerId: B });
+    await vi.waitFor(() => expect(names(fx.events)).toContain("auth.failed"));
+    expect(names(fx.events)).not.toContain("auth.completed");
+    expect(names(fx.events)).not.toContain("auth.changed");
+    expect(await fx.credentials.read(B)).toBeUndefined();
+  });
+
+  it("a sign-out whose save fails restores the credential and the state", async () => {
+    const dir = await tempDir();
+    const stateStore = new HalfFailingStateStore(dir);
+    const fx = await setup({ stateStore });
+    const bot = await fx.createBot("One");
+    await fx.signIn(A);
+    await fx.signIn(B);
+    expect(await agentOf(fx.harness, bot)).toBe(ON_B);
+    stateStore.failNext = true; // the fallback state reaches disk, then the save reports failure
+    const res = await fx.req("auth.logout", { providerId: B });
+    expect(res.type).toBe("error");
+    expect(await fx.credentials.read(B)).toBeDefined();
+    expect(await savedState(dir)).toMatchObject({ active: B });
+    expect((await fx.req("auth.status")).result.activeProvider).toBe(B);
+    expect(await agentOf(fx.harness, bot)).toBe(ON_B);
+  });
+
+  it("a send that waited out a sign-in to its own provider checks credentials again", async () => {
+    const gate = gatedLogin();
+    const fx = await setup({ loginFn: gate.loginFn });
+    const bot = await fx.createBot("One");
+    let stored = false;
+    const models = fx.core["piModels"];
+    const original = models.getAuth.bind(models);
+    let checked!: () => void;
+    const checkedOnce = new Promise<void>((r) => (checked = r));
+    vi.spyOn(models, "getAuth").mockImplementation(async (target) => {
+      if (typeof target === "string" && target === A && !stored) {
+        checked();
+        return undefined;
+      }
+      return original(target);
+    });
+    let release!: () => void;
+    const hold = new Promise<void>((r) => (release = r));
+    let entered!: () => void;
+    const inSweep = new Promise<void>((r) => (entered = r));
+    wrapSweep(fx.core, (sweep) => async (...args) => {
+      entered();
+      await hold;
+      return sweep(...args);
+    });
+    const login = await startLogin(fx, gate, A);
+    login.settle("tok");
+    await inSweep;
+    const sending = fx.req("bots.send", { botId: bot, text: "hi", clientMessageId: "m1" });
+    await checkedOnce; // rejected on the first look; now waiting for the transition
+    stored = true; // the sign-in finishes without moving the bot
+    release();
+    expect((await sending).result).toEqual({ accepted: true });
+    expect(names(fx.events)).not.toContain("bot.error");
   });
 });

@@ -1333,6 +1333,7 @@ struct AppFeatureTests {
         store.exhaustivity = .off
 
         await store.send(.daemonEvent(.connectionChanged(.reconnected)))
+        await store.finish()
         await store.skipReceivedActions()
         let reset = store.state.login
         #expect(reset?.screen == .chooser)
@@ -1408,6 +1409,85 @@ struct AppFeatureTests {
         #expect(store.state.isSignedIn)
     }
 
+    @Test("a stale auth_required check drops the login decision entirely")
+    func staleAuthRequiredCheckShowsNoSheet() async {
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let status = bothSignedIn(active: "anthropic")
+        let store = TestStore(
+            initialState: AppFeature.State(
+                daemonStatus: .connected,
+                isSignedIn: true,
+                accounts: accounts(for: status)
+            )
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.daemonClient.authStatus = {
+                for await _ in gate { break }
+                return status
+            }
+        }
+        store.exhaustivity = .off
+
+        // Claude 401 starts a read; Claude re-auth (auth.changed, still active) lands first.
+        await store.send(.daemonEvent(.botError(botID: "9", code: "auth_required", message: "x", background: false, providerID: "anthropic")))
+        await store.send(.daemonEvent(.authChanged(status)))
+        release.yield()
+        await store.finish()
+        await store.skipReceivedActions()
+        #expect(store.state.login == nil)
+        #expect(store.state.isSignedIn)
+    }
+
+    @Test("after a reconnect, a re-auth of an already signed-in provider keeps the retry prompt")
+    func reconnectKeepsRetryForReauth() async {
+        let status = bothSignedIn(active: "anthropic")
+        var initial = interruptedLoginState(provider: .anthropic)
+        initial.accounts = accounts(for: status)
+        initial.isSignedIn = true
+        let store = TestStore(initialState: initial) {
+            AppFeature()
+        } withDependencies: {
+            $0.daemonClient.hello = { stubHello }
+            $0.daemonClient.botsList = { [] }
+            $0.daemonClient.authStatus = { status }
+        }
+        store.exhaustivity = .off
+
+        await store.send(.daemonEvent(.connectionChanged(.reconnected)))
+        await store.finish()
+        await store.skipReceivedActions()
+        #expect(store.state.login?.isIdleChooser == true)
+        #expect(store.state.login?.errorMessage == "Sign-in was interrupted. Try again.")
+    }
+
+    @Test("a sign-out reply re-reads auth.status, so a daemon without auth.changed still updates the row")
+    func signOutRereadsStatus() async {
+        let both = bothSignedIn(active: "anthropic")
+        let after = AuthStatusResult(
+            providers: [
+                ProviderStatus(providerID: "anthropic", type: "oauth", source: "stored"),
+                ProviderStatus(providerID: "openai", type: nil, source: nil),
+            ],
+            activeProvider: "anthropic"
+        )
+        let store = TestStore(
+            initialState: AppFeature.State(daemonStatus: .connected, isSignedIn: true, accounts: accounts(for: both))
+        ) {
+            AppFeature()
+        } withDependencies: {
+            $0.daemonClient.authLogout = { _ in AuthLogoutResult(loggedOut: true, activeProvider: nil) }
+            $0.daemonClient.authStatus = { after }
+        }
+        store.exhaustivity = .off
+
+        await store.send(.accounts(.signOutButtonTapped(.openai)))
+        await store.finish()
+        await store.skipReceivedActions()
+        #expect(!store.state.accounts.isSignedIn(.openai))
+        #expect(store.state.accounts.isSignedIn(.anthropic))
+    }
+
     private func interruptedLoginState(provider: AuthProvider) -> AppFeature.State {
         var login = LoginFeature.State()
         login.provider = provider
@@ -1435,6 +1515,7 @@ struct AppFeatureTests {
         store.exhaustivity = .off
 
         await store.send(.daemonEvent(.connectionChanged(.reconnected)))
+        await store.finish()
         await store.skipReceivedActions()
         #expect(store.state.login == nil)
         #expect(store.state.isSignedIn)
@@ -1460,6 +1541,7 @@ struct AppFeatureTests {
         store.exhaustivity = .off
 
         await store.send(.daemonEvent(.connectionChanged(.reconnected)))
+        await store.finish()
         await store.skipReceivedActions()
         #expect(store.state.login?.isIdleChooser == true)
         #expect(store.state.login?.errorMessage == "Sign-in was interrupted. Try again.")
@@ -1486,6 +1568,7 @@ struct AppFeatureTests {
         store.exhaustivity = .off
 
         await store.send(.daemonEvent(.connectionChanged(.reconnected)))
+        await store.finish()
         await store.skipReceivedActions()
         #expect(store.state.connectors.signingInID == nil)
         #expect(store.state.connectors.actionErrors.isEmpty)
@@ -1537,7 +1620,10 @@ struct AppFeatureTests {
         }
         let message = "ChatGPT sign-in worked, but GPT-6.2 Sol isn't available for this account."
         await store.send(.daemonEvent(.authFailed(loginID: "login-1", message: message, code: "model_unavailable")))
-        await store.receive(\.login.presented.loginFailed) {
+        await store.receive({ action in
+            guard case .login(.presented(.loginFailed("login-1", message, "model_unavailable"))) = action else { return false }
+            return true
+        }) {
             $0.login?.screen = .chooser
             $0.login?.loginID = nil
             $0.login?.errorMessage = message
@@ -1557,6 +1643,7 @@ struct AppFeatureTests {
         store.exhaustivity = .off
 
         await store.send(.daemonEvent(.connectionChanged(.reconnected)))
+        await store.finish()
         await store.skipReceivedActions()
         #expect(store.state.accounts.activeProvider == .openai)
         #expect(store.state.isSignedIn)

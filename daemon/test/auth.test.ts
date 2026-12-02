@@ -606,13 +606,7 @@ describe("bots.send auth pre-check", () => {
         instructions: "",
         model: "anthropic/claude-sonnet-5-5",
       });
-      // bots.create stores the model metadata; the bot is in the registry.
-      // bots.send will check getAuth("anthropic") which returns undefined → bot.error.
-      if (createRes.type !== "result") {
-        // The bot may fail to create if there's no anthropic provider; that's OK.
-        // Just skip.
-        return;
-      }
+      expect(createRes.type).toBe("result");
       const botId = (createRes as { result: { id: string } }).result.id;
 
       const sendRes = await core.handleRequest({
@@ -623,16 +617,12 @@ describe("bots.send auth pre-check", () => {
         clientMessageId: "cm-auth-check",
       });
 
-      // Either: accepted: false (auth pre-check failed) or error (bad provider)
-      // We expect { accepted: false, code, providerId } and no bot.error event.
-      if (sendRes.type === "result") {
-        expect(sendRes.result).toMatchObject({
-          accepted: false,
-          code: "auth_required",
-          providerId: "anthropic",
-        });
-        expect(events.find((e) => e.event === "bot.error")).toBeUndefined();
-      }
+      expect(sendRes).toEqual({
+        id: "r2",
+        type: "result",
+        result: { accepted: false, code: "auth_required", providerId: "anthropic" },
+      });
+      expect(events.find((e) => e.event === "bot.error")).toBeUndefined();
 
       await rm(tmpDir, { recursive: true, force: true });
     } finally {

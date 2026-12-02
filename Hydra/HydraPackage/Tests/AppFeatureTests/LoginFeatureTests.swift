@@ -409,29 +409,72 @@ struct LoginFeatureTests {
         await store.send(.loginFailed(loginID: "login-stale", message: "something went wrong"))
     }
 
-    @Test("OAuth: auth.prompt arriving before _loginStarted (isPendingLoginStart) is accepted (gap 4)")
-    func oauthPromptBeforeLoginIDAccepted() async {
-        // Simulate the race: auth.login is still in flight (isPendingLoginStart = true, loginID = nil).
+    @Test("OAuth: events before _loginStarted are buffered, then only this login's are replayed")
+    func eventsBeforeLoginStartedAreBufferedAndFiltered() async {
         var initial = LoginFeature.State()
+        initial.provider = .openai
+        initial.screen = .oauthInProgress
+        initial.isLoading = true
         initial.isPendingLoginStart = true
 
         let store = TestStore(initialState: initial) {
             LoginFeature()
         }
+        store.exhaustivity = .off(showSkippedAssertions: false)
 
-        await store.send(.promptReceived(
-            loginID: "login-any",
-            promptID: "prompt-early",
-            kind: "manual_code",
-            message: "Code?",
-            placeholder: nil,
-            options: nil
-        )) {
-            $0.pendingPromptID = "prompt-early"
-            $0.pendingPromptKind = "manual_code"
-            $0.pendingPromptMessage = "Code?"
-            $0.isLoading = false
+        // A cancelled earlier login's failure arrives first, then this login's prompt.
+        await store.send(.loginFailed(loginID: "login-A", message: "cancelled", code: "cancelled")) {
+            $0.bufferedEvents = [.failed(loginID: "login-A", message: "cancelled", code: "cancelled")]
         }
+        #expect(store.state.screen == .oauthInProgress, "A buffered failure must not reset the sheet")
+        await store.send(.promptReceived(
+            loginID: "login-B", promptID: "p1", kind: "manual_code", message: "Code?", placeholder: nil, options: nil
+        ))
+        #expect(store.state.pendingPromptID == nil, "Buffered, not applied, until the id is known")
+
+        await store.send(._loginStarted(loginID: "login-B"))
+        await store.receive(\.promptReceived)
+        #expect(store.state.loginID == "login-B")
+        #expect(store.state.screen == .oauthInProgress)
+        #expect(store.state.pendingPromptID == "p1")
+        #expect(store.state.bufferedEvents.isEmpty)
+        await store.finish()
+    }
+
+    @Test("OAuth: a completion for another provider cannot complete a pending sign-in")
+    func completionForOtherProviderIgnoredWhilePending() async {
+        var initial = LoginFeature.State()
+        initial.provider = .openai
+        initial.screen = .oauthInProgress
+        initial.isPendingLoginStart = true
+
+        let store = TestStore(initialState: initial) {
+            LoginFeature()
+        }
+        await store.send(.completed(loginID: "login-claude", providerID: "anthropic"))
+        #expect(!store.state.isCompleted)
+    }
+
+    @Test("OAuth: a completion for this provider's login buffered while pending completes on start")
+    func bufferedCompletionReplaysOnStart() async {
+        var initial = LoginFeature.State()
+        initial.provider = .openai
+        initial.screen = .oauthInProgress
+        initial.isPendingLoginStart = true
+
+        let store = TestStore(initialState: initial) {
+            LoginFeature()
+        } withDependencies: {
+            $0.dismiss = DismissEffect {}
+        }
+        store.exhaustivity = .off(showSkippedAssertions: false)
+        await store.send(.completed(loginID: "login-B", providerID: "openai"))
+        #expect(!store.state.isCompleted)
+        await store.send(._loginStarted(loginID: "login-B"))
+        await store.receive(\.completed)
+        await store.receive(\.delegate)
+        #expect(store.state.isCompleted)
+        await store.finish()
     }
 
     @Test("OAuth: auth events with a different loginID are ignored (gap 4)")

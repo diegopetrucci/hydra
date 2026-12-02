@@ -571,6 +571,9 @@ after the `auth.changed` event.
 is emitted before this reply; an app takes account state from the event (or from
 `auth.status`), not from this reply.
 
+If the sign-out fails part way (for example the state cannot be saved), the
+credential and the active-provider state are restored and an error is returned.
+
 ---
 
 ### `auth.setActiveProvider`

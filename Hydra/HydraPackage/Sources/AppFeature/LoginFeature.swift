@@ -15,6 +15,36 @@ public struct LoginFeature {
         case oauthInProgress
     }
 
+    // MARK: - Buffered events
+
+    public enum BufferedEvent: Equatable, Sendable {
+        case authURL(loginID: String, url: String, instructions: String?)
+        case prompt(loginID: String, promptID: String, kind: String, message: String, placeholder: String?, options: [AuthPromptOption]?)
+        case completed(loginID: String, providerID: String)
+        case failed(loginID: String, message: String, code: String?)
+
+        var loginID: String {
+            switch self {
+            case .authURL(let id, _, _), .prompt(let id, _, _, _, _, _),
+                 .completed(let id, _), .failed(let id, _, _):
+                id
+            }
+        }
+
+        var action: Action {
+            switch self {
+            case .authURL(let id, let url, let instructions):
+                .authURLReceived(loginID: id, url: url, instructions: instructions)
+            case .prompt(let id, let promptID, let kind, let message, let placeholder, let options):
+                .promptReceived(loginID: id, promptID: promptID, kind: kind, message: message, placeholder: placeholder, options: options)
+            case .completed(let id, let providerID):
+                .completed(loginID: id, providerID: providerID)
+            case .failed(let id, let message, let code):
+                .loginFailed(loginID: id, message: message, code: code)
+            }
+        }
+    }
+
     // MARK: - State
 
     @ObservableState
@@ -33,6 +63,10 @@ public struct LoginFeature {
         /// True when the user cancelled while `auth.login` was still in flight.
         /// `_loginStarted` will cancel the returned loginID immediately.
         public var shouldCancelOnStart: Bool = false
+        /// Daemon events that arrived while `auth.login` was in flight (no loginID yet). A
+        /// cancelled earlier login can emit its own events here; once the start reply names
+        /// this sheet's login, only that login's events are replayed and the rest dropped.
+        public var bufferedEvents: [BufferedEvent] = []
         public var oauthURL: String?
         public var oauthInstructions: String?
         public var pendingPromptID: String?
@@ -61,6 +95,7 @@ public struct LoginFeature {
             loginID = nil
             isPendingLoginStart = false
             shouldCancelOnStart = false
+            bufferedEvents = []
             isLoading = false
             oauthURL = nil
             oauthInstructions = nil
@@ -141,6 +176,7 @@ public struct LoginFeature {
                 state.screen = .oauthInProgress
                 state.isLoading = true
                 state.isPendingLoginStart = true
+                state.bufferedEvents = []
                 state.errorMessage = nil
                 let client = daemonClient
                 return .run { send in
@@ -167,6 +203,8 @@ public struct LoginFeature {
 
             case ._loginStarted(let loginID):
                 state.isPendingLoginStart = false
+                let buffered = state.bufferedEvents.filter { $0.loginID == loginID }
+                state.bufferedEvents = []
                 if state.shouldCancelOnStart {
                     // The user cancelled before we got the loginID. Cancel it immediately.
                     state.shouldCancelOnStart = false
@@ -175,11 +213,15 @@ public struct LoginFeature {
                 }
                 state.loginID = loginID
                 state.isLoading = false
-                return .none
+                guard !buffered.isEmpty else { return .none }
+                return .run { send in
+                    for event in buffered { await send(event.action) }
+                }
 
             case ._loginStartFailed(let message):
                 state.isPendingLoginStart = false
                 state.shouldCancelOnStart = false
+                state.bufferedEvents = []
                 state.isLoading = false
                 state.errorMessage = message
                 return .none
@@ -269,9 +311,13 @@ public struct LoginFeature {
             // MARK: Daemon events (from AppFeature)
 
             case .authURLReceived(let loginID, let url, let instructions):
-                // Accept if loginID matches, or if we're still waiting for our loginID
-                // (isPendingLoginStart guards against wildcard matches before login starts).
-                guard state.loginID == loginID || (state.loginID == nil && state.isPendingLoginStart) else { return .none }
+                // While our loginID is unknown (start in flight) the event is buffered: it may
+                // belong to a cancelled earlier login. Otherwise the id must match.
+                if state.loginID == nil && state.isPendingLoginStart {
+                    state.bufferedEvents.append(.authURL(loginID: loginID, url: url, instructions: instructions))
+                    return .none
+                }
+                guard state.loginID == loginID else { return .none }
                 state.oauthURL = url
                 state.oauthInstructions = instructions
                 // Gap (5): automatically open the browser when the URL arrives.
@@ -280,7 +326,11 @@ public struct LoginFeature {
                 return .run { _ in await openURL(urlObj) }
 
             case .promptReceived(let loginID, let promptID, let kind, let message, let placeholder, let options):
-                guard state.loginID == loginID || (state.loginID == nil && state.isPendingLoginStart) else { return .none }
+                if state.loginID == nil && state.isPendingLoginStart {
+                    state.bufferedEvents.append(.prompt(loginID: loginID, promptID: promptID, kind: kind, message: message, placeholder: placeholder, options: options))
+                    return .none
+                }
+                guard state.loginID == loginID else { return .none }
                 state.pendingPromptID = promptID
                 state.pendingPromptKind = kind
                 state.pendingPromptMessage = message
@@ -289,9 +339,14 @@ public struct LoginFeature {
                 state.isLoading = false
                 return .none
 
-            case .completed(let loginID, _):
-                // Ignore when no login is in progress: loginID must be known OR a start is pending.
-                guard state.loginID == loginID || (state.loginID == nil && state.isPendingLoginStart) else { return .none }
+            case .completed(let loginID, let providerID):
+                // A completion for another provider's login never completes this sheet.
+                if let provider = state.provider, provider.rawValue != providerID { return .none }
+                if state.loginID == nil && state.isPendingLoginStart {
+                    state.bufferedEvents.append(.completed(loginID: loginID, providerID: providerID))
+                    return .none
+                }
+                guard state.loginID == loginID else { return .none }
                 state.isCompleted = true
                 let dismiss = dismiss
                 return .run { send in
@@ -300,8 +355,12 @@ public struct LoginFeature {
                 }
 
             case .loginFailed(let loginID, let message, let code):
-                // Ignore when no login is in progress: loginID must be known OR a start is pending.
-                guard state.loginID == loginID || (state.loginID == nil && state.isPendingLoginStart) else { return .none }
+                // A failure while our id is unknown may be a cancelled earlier login's: buffer it.
+                if state.loginID == nil && state.isPendingLoginStart {
+                    state.bufferedEvents.append(.failed(loginID: loginID, message: message, code: code))
+                    return .none
+                }
+                guard state.loginID == loginID else { return .none }
                 // The login is over: go back to the chooser, so a failure (a plan that
                 // isn't eligible, a model the account lacks) can be answered by trying
                 // either provider again. A cancellation is not an error to show.

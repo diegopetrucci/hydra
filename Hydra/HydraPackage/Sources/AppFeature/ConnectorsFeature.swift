@@ -157,7 +157,10 @@ public struct ConnectorsFeature {
                 await send(._loadFailed(error.localizedDescription))
             }
         }
+        .cancellable(id: CancelID.reload, cancelInFlight: true)
     }
+
+    private enum CancelID { case reload }
 
     /// Friendly text for daemon error codes; otherwise the daemon's own message.
     static func message(for error: Error) -> String {

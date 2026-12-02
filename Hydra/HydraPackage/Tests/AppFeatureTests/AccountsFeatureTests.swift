@@ -114,6 +114,7 @@ struct AccountsFeatureTests {
 
             await store.send(.signOutButtonTapped(provider)) { $0.signingOut = [provider] }
             await store.receive(\._signOutFinished) { $0.signingOut = [] }
+            await store.receive(\.delegate.statusRefreshRequested)
             #expect(store.state.activeProvider == .anthropic)
             #expect(requested.value == [provider.rawValue])
         }
@@ -140,6 +141,6 @@ struct AccountsFeatureTests {
             AccountsFeature()
         }
         await store.send(.signInButtonTapped(.openai))
-        await store.receive(\.delegate.signInRequested)
+        await store.receive(\.delegate.signInRequested, .openai)
     }
 }

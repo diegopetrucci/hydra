@@ -37,6 +37,33 @@ struct ConnectorsFeatureTests {
         }
     }
 
+    @Test("a newer reload cancels the one in flight, so only the latest completes")
+    func overlappingReloadsCancelEarlier() async {
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let calls = LockIsolated(0)
+        let store = TestStore(initialState: ConnectorsFeature.State()) {
+            ConnectorsFeature()
+        } withDependencies: { [sentry, notion] in
+            $0.daemonClient.connectorsList = {
+                let call = calls.withValue { $0 += 1; return $0 }
+                if call == 1 {
+                    for await _ in gate { break }
+                    return [sentry]
+                }
+                return [sentry, notion]
+            }
+        }
+
+        await store.send(.onAppear) { $0.isLoading = true }
+        await store.send(.reconnected)
+        await store.receive(\._loaded) {
+            $0.isLoading = false
+            $0.connectors = [self.sentry, self.notion]
+        }
+        release.yield()
+        await store.finish()
+    }
+
     @Test("a reconnect clears the pending sign-in and replaces rows, keeping newer updates")
     func reconnectResetsPane() async {
         let stale = Connector(id: "sentry", name: "Sentry", status: .connecting)

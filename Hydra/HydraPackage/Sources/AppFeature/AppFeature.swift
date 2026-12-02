@@ -48,6 +48,9 @@ public struct AppFeature {
         /// Counts `auth.changed` events. An `auth.status` read records it when it starts and
         /// is discarded if it moved, so a late reply cannot undo a newer event.
         public var authEpoch: Int = 0
+        /// Whether the provider of a sheet cut short by a reconnect was signed out when the
+        /// daemon restarted. Only then does a signed-in status prove the login finished.
+        public var interruptedProviderWasSignedOut: Bool = false
         @Presents public var botDetails: BotDetailsFeature.State?
 
         public enum LoginHost: Equatable, Sendable {
@@ -370,10 +373,14 @@ public struct AppFeature {
             return requestLogin(forProvider: providerID, into: &state)
 
         case ._authRequiredChecked(let providerID, let status, let epoch):
-            // A superseded snapshot is dropped, and the decision uses the current state.
-            if let status, epoch == state.authEpoch { applyAuthStatus(status, into: &state) }
+            // A superseded read is dropped entirely: its decision was made on old state.
+            guard epoch == state.authEpoch else { return .none }
+            if let status { applyAuthStatus(status, into: &state) }
             showLoginIfNeeded(forProvider: providerID, into: &state)
             return .none
+
+        case .accounts(.delegate(.statusRefreshRequested)):
+            return authStatusEffect(epoch: state.authEpoch)
 
         case .accounts(.delegate(.signInRequested(let provider))):
             // One sign-in at a time. A sheet that is only an idle chooser is taken over by
@@ -628,7 +635,8 @@ public struct AppFeature {
             if !state.connectors.connectors.isEmpty || state.connectors.isLoading {
                 effects.append(.send(.connectors(.reconnected)))
             }
-            if state.login != nil {
+            if let login = state.login {
+                state.interruptedProviderWasSignedOut = login.provider.map { !state.accounts.isSignedIn($0) } ?? false
                 effects.append(.send(.login(.presented(.daemonReconnected))))
             }
             // Notify the chat feature so it clears transient state and reloads history.
@@ -742,10 +750,12 @@ public struct AppFeature {
         state.accounts.apply(status)
         let hasCredential = status.providers.contains { $0.type != nil }
         state.isSignedIn = hasCredential
-        // A sheet reset by a reconnect: if the provider it was attempting turns out to be
-        // signed in (the daemon stored the credential before it died), the sign-in
-        // succeeded and there is nothing left to retry.
-        if let attempted = state.login?.interruptedProvider, state.accounts.isSignedIn(attempted) {
+        // A sheet reset by a reconnect: if the provider it was attempting was signed out
+        // and is signed in now (the daemon stored the credential before it died), the
+        // sign-in succeeded. A re-auth of a provider that was already signed in proves
+        // nothing (the old credential may be what status reports): keep the retry prompt.
+        if let attempted = state.login?.interruptedProvider, state.interruptedProviderWasSignedOut,
+           state.accounts.isSignedIn(attempted) {
             state.login = nil
             state.loginHost = .main
         }

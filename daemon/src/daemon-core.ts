@@ -1061,6 +1061,11 @@ export class DaemonCore {
           await this.accounts.exclusive(async () => {});
           waited = true;
           next = providerOf();
+          // The transition may have stored the credential without moving the bot.
+          if (next === provider) {
+            auth = await this.piModels.getAuth(provider).catch(() => undefined);
+            continue;
+          }
         }
         if (next === undefined || next === provider) break;
         provider = next;

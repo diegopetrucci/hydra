@@ -11,7 +11,8 @@ A personal macOS app for named chat bots, backed by a local Node daemon built on
 - **CI watch** wakes a bot when a check on one of your PRs starts failing.
 - **Memory**: each bot remembers what you tell it, and "About you" is shared by all bots.
 - **Sign in with Claude or ChatGPT.** Choose which one the bots use in Settings (⌘,) → Accounts.
-- **Connectors**: Sentry, Notion, Swarmia, Amplitude and Granola, plus web search, managed in Settings → Connectors.
+- **Connectors**: Sentry, Notion, Swarmia, Amplitude and Granola, managed in Settings → Connectors.
+- **Web search**: every bot can search and fetch web pages (a separate capability, not a connector).
 - **Notifications** arrive when a reply lands while the app is in the background.
 
 ## Run
