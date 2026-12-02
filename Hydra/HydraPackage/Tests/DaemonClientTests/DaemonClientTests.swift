@@ -511,6 +511,77 @@ struct DaemonClientTests {
             )
         }
 
+        @Test("parses the providerId on bot.error and the code on auth.failed")
+        func parsesProviderAndFailureCode() async {
+            let controller = DaemonController()
+            let error = #"{"type":"event","event":"bot.error","botId":"2","code":"auth_required","message":"ChatGPT sign-in has expired or is missing.","providerId":"openai"}"#
+            #expect(
+                await controller.parseEvent("bot.error", data: Data(error.utf8))
+                    == .botError(
+                        botID: "2", code: "auth_required",
+                        message: "ChatGPT sign-in has expired or is missing.",
+                        background: false, providerID: "openai"
+                    )
+            )
+
+            let failed = #"{"type":"event","event":"auth.failed","loginId":"l1","message":"Login cancelled","code":"cancelled"}"#
+            #expect(
+                await controller.parseEvent("auth.failed", data: Data(failed.utf8))
+                    == .authFailed(loginID: "l1", message: "Login cancelled", code: "cancelled")
+            )
+            let plain = #"{"type":"event","event":"auth.failed","loginId":"l1","message":"Login failed."}"#
+            #expect(
+                await controller.parseEvent("auth.failed", data: Data(plain.utf8))
+                    == .authFailed(loginID: "l1", message: "Login failed.", code: nil)
+            )
+        }
+
+        @Test("parses auth.changed with the active provider and the credential source")
+        func parsesAuthChanged() async {
+            let controller = DaemonController()
+            let json = #"{"type":"event","event":"auth.changed","providers":[{"providerId":"anthropic","type":"api_key","source":"env"},{"providerId":"openai","type":null}],"activeProvider":"anthropic"}"#
+            let event = await controller.parseEvent("auth.changed", data: Data(json.utf8))
+            #expect(
+                event == .authChanged(
+                    AuthStatusResult(
+                        providers: [
+                            ProviderStatus(providerID: "anthropic", type: "api_key", source: "env"),
+                            ProviderStatus(providerID: "openai", type: nil, source: nil),
+                        ],
+                        activeProvider: "anthropic"
+                    )
+                )
+            )
+        }
+
+        @Test("decodes both bots.send result shapes")
+        func decodesSendResults() throws {
+            let accepted = try JSONDecoder().decode(SendResult.self, from: Data(#"{"accepted":true}"#.utf8))
+            #expect(accepted == SendResult(accepted: true))
+            let rejected = try JSONDecoder().decode(
+                SendResult.self,
+                from: Data(#"{"accepted":false,"code":"auth_required","providerId":"openai"}"#.utf8)
+            )
+            #expect(rejected == SendResult(accepted: false, code: "auth_required", providerID: "openai"))
+        }
+
+        @Test("decodes auth.status without activeProvider and the logout and pick results")
+        func decodesAuthResults() throws {
+            let old = try JSONDecoder().decode(
+                AuthStatusResult.self,
+                from: Data(#"{"providers":[{"providerId":"anthropic","type":null}]}"#.utf8)
+            )
+            #expect(old.activeProvider == nil)
+            let logout = try JSONDecoder().decode(
+                AuthLogoutResult.self, from: Data(#"{"loggedOut":true,"activeProvider":"openai"}"#.utf8)
+            )
+            #expect(logout == AuthLogoutResult(loggedOut: true, activeProvider: "openai"))
+            let pick = try JSONDecoder().decode(
+                SetActiveProviderResult.self, from: Data(#"{"activeProvider":"openai","moved":4}"#.utf8)
+            )
+            #expect(pick == SetActiveProviderResult(activeProvider: "openai", moved: 4))
+        }
+
         @Test("parses the routines.changed event")
         func parsesRoutinesChanged() async {
             let controller = DaemonController()
@@ -1014,7 +1085,7 @@ struct DaemonClientTests {
                 return false
             }
             guard let failedEvent,
-                  case .authFailed(let failedLoginID, let message) = failedEvent else {
+                  case .authFailed(let failedLoginID, let message, _) = failedEvent else {
                 Issue.record("Timed out waiting for auth.failed after authCancel")
                 return
             }

@@ -323,11 +323,67 @@ public struct ModelDescriptor: Codable, Equatable, Sendable {
 
 // MARK: - AuthStatusResult
 
+/// The shape of `auth.status` and of the `auth.changed` event.
 public struct AuthStatusResult: Codable, Equatable, Sendable {
     public let providers: [ProviderStatus]
+    /// The provider the bots run on: `"anthropic"`, `"openai"`, or `nil` when nobody is
+    /// signed in. Older daemons omit it.
+    public let activeProvider: String?
 
-    public init(providers: [ProviderStatus]) {
+    public init(providers: [ProviderStatus], activeProvider: String? = nil) {
         self.providers = providers
+        self.activeProvider = activeProvider
+    }
+}
+
+/// The result of `bots.send`. A rejected send names why, so the app can fail just that
+/// message and decide on a sign-in sheet; the daemon emits no `bot.error` for it.
+public struct SendResult: Codable, Equatable, Sendable, ExpressibleByBooleanLiteral {
+    public let accepted: Bool
+    /// `"auth_required"` when the bot's provider has no usable credential.
+    public let code: String?
+    /// The provider that failed, when `code` is `auth_required`.
+    public let providerID: String?
+
+    public init(accepted: Bool, code: String? = nil, providerID: String? = nil) {
+        self.accepted = accepted
+        self.code = code
+        self.providerID = providerID
+    }
+
+    public init(booleanLiteral value: Bool) {
+        self.init(accepted: value)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case accepted
+        case code
+        case providerID = "providerId"
+    }
+}
+
+/// The result of `auth.logout`.
+public struct AuthLogoutResult: Codable, Equatable, Sendable {
+    public let loggedOut: Bool
+    /// The provider the bots run on after the sign-out; `nil` when nobody is signed in
+    /// (or the daemon predates the field).
+    public let activeProvider: String?
+
+    public init(loggedOut: Bool, activeProvider: String? = nil) {
+        self.loggedOut = loggedOut
+        self.activeProvider = activeProvider
+    }
+}
+
+/// The result of `auth.setActiveProvider`.
+public struct SetActiveProviderResult: Codable, Equatable, Sendable {
+    public let activeProvider: String?
+    /// How many bots were moved to the provider's model.
+    public let moved: Int
+
+    public init(activeProvider: String?, moved: Int) {
+        self.activeProvider = activeProvider
+        self.moved = moved
     }
 }
 
@@ -741,12 +797,19 @@ public enum DaemonEvent: Equatable, Sendable {
     case botActivity(botID: String, activity: BotActivity)
     /// `background` is `true` when no person started the failed run (a routine run, a
     /// CI wake, the intro), so the app must not offer Retry on the user's last message.
-    case botError(botID: String, code: String, message: String, background: Bool)
+    ///
+    /// `providerID` is set on `auth_required` when the daemon knows which provider the
+    /// failed request ran on; it is `nil` when it cannot tell.
+    case botError(botID: String, code: String, message: String, background: Bool, providerID: String? = nil)
     case authURL(loginID: String, url: String, instructions: String?)
     case authInfo(loginID: String, message: String)
     case authPrompt(loginID: String, promptID: String, kind: String, message: String, placeholder: String?, options: [AuthPromptOption]?)
     case authCompleted(loginID: String, providerID: String)
-    case authFailed(loginID: String, message: String)
+    /// `code` is the daemon's optional machine-readable reason (`cancelled`,
+    /// `model_unavailable`, `not_eligible`, …); `message` is always user-facing.
+    case authFailed(loginID: String, message: String, code: String? = nil)
+    /// The account state changed (sign-in, sign-out or an active-provider pick).
+    case authChanged(AuthStatusResult)
     case connectorSignInURL(connectorID: String, url: String)
     case connectorUpdated(Connector)
     /// A bot's routines changed (created, updated, paused, resumed, deleted, or a run

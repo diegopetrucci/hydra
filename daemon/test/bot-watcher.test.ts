@@ -196,9 +196,69 @@ describe("bot.error background marker", () => {
 
     expect(botErrors(emitted)[0]).toMatchObject({
       code: "auth_required",
-      message: "Anthropic API key is missing or invalid.",
+      message: "Sign-in has expired or is missing.",
     });
     expect(JSON.stringify(emitted)).not.toContain("SENTINEL_RAW_ERROR");
+  });
+
+  it.each([
+    [
+      "subscription_sharing_user_not_eligible",
+      "not_eligible",
+      "Your ChatGPT plan can't be used from other apps.",
+    ],
+    [
+      "subscription_sharing_usage_limit_exceeded",
+      "usage_limit",
+      "You've reached your ChatGPT usage limit.",
+    ],
+    [
+      "subscription_sharing_usage_unavailable",
+      "generation_failed",
+      "ChatGPT usage is temporarily unavailable. Try again.",
+    ],
+  ])(
+    "maps the ChatGPT plan error %s without treating it as a sign-in problem",
+    async (text, code, message) => {
+      const { watcher, emitted } = makeWatcher();
+      await watcher.seedFrame(frame());
+      // The 403 in the text would otherwise read as an auth failure.
+      await watcher.view(
+        frame({ failure: { ...FAILED, detail: `403 ${text} SENTINEL_RAW_ERROR_sk_live_abc123` } }),
+      );
+      expect(botErrors(emitted)[0]).toMatchObject({ code, message });
+      expect(botErrors(emitted)[0]).not.toHaveProperty("providerId");
+      expect(JSON.stringify(emitted)).not.toContain("SENTINEL_RAW_ERROR");
+    },
+  );
+
+  it("names the provider of the failed request in an auth error, and only then", async () => {
+    const { watcher, emitted } = makeWatcher();
+    await watcher.seedFrame(frame());
+    await watcher.view(frame({ failure: { ...FAILED, detail: "HTTP 401 unauthorized" } }), [
+      assistantEntry(10, "", { stopReason: "error" }),
+    ]);
+    expect(botErrors(emitted)[0]).toMatchObject({
+      code: "auth_required",
+      message: "Claude sign-in has expired or is missing.",
+      providerId: "anthropic",
+    });
+  });
+
+  it("does not name a provider from an error entry an earlier frame saw", async () => {
+    const { watcher, emitted } = makeWatcher();
+    await watcher.seedFrame(frame());
+    // A retry's failed attempt is persisted without ending the run ...
+    await watcher.view(frame({ run: { inputs: [1] } }), [
+      assistantEntry(10, "", { stopReason: "error" }),
+    ]);
+    // ... and a later, different failure arrives with no assistant entry of its own.
+    await watcher.view(frame({ failure: { ...FAILED, detail: "HTTP 401 unauthorized" } }));
+    expect(botErrors(emitted)[0]).toMatchObject({
+      code: "auth_required",
+      message: "Sign-in has expired or is missing.",
+    });
+    expect(botErrors(emitted)[0]).not.toHaveProperty("providerId");
   });
 
   it("emits exactly one idle for a visible failure, then thinking for the successor", async () => {

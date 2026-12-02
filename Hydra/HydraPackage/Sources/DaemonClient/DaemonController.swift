@@ -153,14 +153,14 @@ actor DaemonController {
         return try isoDecoder.decode([Message].self, from: data)
     }
 
-    func botsSend(botID: String, text: String, clientMessageID: String) async throws -> Bool {
+    func botsSend(botID: String, text: String, clientMessageID: String) async throws -> SendResult {
         let params: [String: Any] = [
             "botId": botID,
             "text": text,
             "clientMessageId": clientMessageID,
         ]
         let data = try await sendRequest(type: "bots.send", params: params)
-        return try plainDecoder.decode(BotsSendResult.self, from: data).accepted
+        return try plainDecoder.decode(SendResult.self, from: data)
     }
 
     func botsStop(botID: String) async throws -> Bool {
@@ -191,9 +191,14 @@ actor DaemonController {
         return try plainDecoder.decode(AuthCancelResult.self, from: data).cancelled
     }
 
-    func authLogout(providerID: String) async throws -> Bool {
+    func authLogout(providerID: String) async throws -> AuthLogoutResult {
         let data = try await sendRequest(type: "auth.logout", params: ["providerId": providerID])
-        return try plainDecoder.decode(AuthLogoutResult.self, from: data).loggedOut
+        return try plainDecoder.decode(AuthLogoutResult.self, from: data)
+    }
+
+    func authSetActiveProvider(providerID: String) async throws -> SetActiveProviderResult {
+        let data = try await sendRequest(type: "auth.setActiveProvider", params: ["providerId": providerID])
+        return try plainDecoder.decode(SetActiveProviderResult.self, from: data)
     }
 
     func connectorsList() async throws -> [Connector] {
@@ -561,7 +566,8 @@ actor DaemonController {
             case "bot.error":
                 let p = try plainDecoder.decode(BotErrorPayload.self, from: data)
                 return .botError(
-                    botID: p.botID, code: p.code, message: p.message, background: p.background ?? false
+                    botID: p.botID, code: p.code, message: p.message,
+                    background: p.background ?? false, providerID: p.providerID
                 )
             case "auth.url":
                 let p = try plainDecoder.decode(AuthURLPayload.self, from: data)
@@ -581,7 +587,9 @@ actor DaemonController {
                 return .authCompleted(loginID: p.loginID, providerID: p.providerID)
             case "auth.failed":
                 let p = try plainDecoder.decode(AuthFailedPayload.self, from: data)
-                return .authFailed(loginID: p.loginID, message: p.message)
+                return .authFailed(loginID: p.loginID, message: p.message, code: p.code)
+            case "auth.changed":
+                return .authChanged(try plainDecoder.decode(AuthStatusResult.self, from: data))
             case "connector.signInUrl":
                 let p = try plainDecoder.decode(ConnectorSignInURLPayload.self, from: data)
                 return .connectorSignInURL(connectorID: p.connectorID, url: p.url)
@@ -726,11 +734,9 @@ private enum AnyJSONValue: Codable {
 
 // MARK: - Private result shapes
 
-private struct BotsSendResult: Decodable      { let accepted: Bool }
 private struct BotsStopResult: Decodable      { let stopped: Bool }
 private struct AuthRespondResult: Decodable   { let accepted: Bool }
 private struct AuthCancelResult: Decodable    { let cancelled: Bool }
-private struct AuthLogoutResult: Decodable    { let loggedOut: Bool }
 
 private struct ConnectorsSignInResult: Decodable  { let accepted: Bool }
 private struct ConnectorsSignOutResult: Decodable { let signedOut: Bool }
@@ -817,7 +823,11 @@ private struct BotErrorPayload: Decodable {
     let botID: String; let code: String; let message: String
     /// Present and `true` only for a failure no person started; absent otherwise.
     let background: Bool?
-    enum CodingKeys: String, CodingKey { case botID = "botId"; case code; case message; case background }
+    /// Present on `auth_required` when the daemon knows the failed request's provider.
+    let providerID: String?
+    enum CodingKeys: String, CodingKey {
+        case botID = "botId"; case code; case message; case background; case providerID = "providerId"
+    }
 }
 
 private struct AuthURLPayload: Decodable {
@@ -847,7 +857,8 @@ private struct AuthCompletedPayload: Decodable {
 
 private struct AuthFailedPayload: Decodable {
     let loginID: String; let message: String
-    enum CodingKeys: String, CodingKey { case loginID = "loginId"; case message }
+    let code: String?
+    enum CodingKeys: String, CodingKey { case loginID = "loginId"; case message; case code }
 }
 
 private struct ConnectorSignInURLPayload: Decodable {

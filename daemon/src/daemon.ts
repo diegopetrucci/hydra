@@ -23,7 +23,8 @@ import type { HarnessSettings } from "@earendil-works/pi-durable";
 import { createShutdown } from "./shutdown.js";
 import { exitOnSessionFailure } from "./session-failure.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { createModels } from "./models.js";
+import { createLoginFn, createModels } from "./models.js";
+import { ProviderStateStore } from "./active-provider.js";
 import { DaemonCore } from "./daemon-core.js";
 import { acquireLock, releaseLock, LockError } from "./lock.js";
 import { FileCredentialStore } from "./credential-store.js";
@@ -229,7 +230,7 @@ async function main(): Promise<void> {
     emitEvent,
     BACKGROUND_CONTEXT,
     credStore,
-    (p, t, i) => models.login(p, t, i),
+    createLoginFn(dataDir),
     [
       ...WEB_TOOL_NAMES,
       ...CI_TOOL_NAMES,
@@ -243,10 +244,11 @@ async function main(): Promise<void> {
     true,
     connectors,
     routines,
-    undefined, // botModel: production always runs the default, BOT_MODEL
+    undefined, // botModels: production always runs the pinned PROVIDER_MODELS
     memory,
     true, // createPrimaryBot: production always creates BOSSMAN
     messaging.service,
+    new ProviderStateStore(dataDir),
   );
   // The extensions are built before the core exists: bind their tools to it
   // here, before start() creates or configures BOSSMAN.

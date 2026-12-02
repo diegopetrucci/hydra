@@ -98,9 +98,13 @@ while a connector is connected, so they are not listed here.
 ### `models.list`
 
 Every bot runs on one model, and `models.list` returns exactly that model, marked
-`default: true`. The app only shows a model picker when more than one model is
-listed, so no picker appears. The model is `BOT_MODEL` in `daemon/src/models.ts`
-(`anthropic/claude-sonnet-5-5` today).
+`default: true`. The app has no model picker, and `bots.create` needs no model.
+The model is the **active provider's** entry in
+`PROVIDER_MODELS` in `daemon/src/models.ts` (`anthropic/claude-sonnet-5-5` or
+`openai/gpt-6.2-sol` at medium reasoning today); with nobody signed in it is the
+default provider's (Claude). It changes when the active provider does (see
+[`auth.setActiveProvider`](#authsetactiveprovider)); read `auth.status` or the
+`auth.changed` event for the provider, not this list.
 
 **Request**
 
@@ -123,9 +127,11 @@ listed, so no picker appears. The model is `BOT_MODEL` in `daemon/src/models.ts`
 
 **Moving every bot to another model.** A bot's model is stored twice — in the
 bot registry and in the conversation's `pi.agent` document — so changing
-`BOT_MODEL` and restarting the daemon moves every bot at start, before routines,
-watchers and the scheduler resume. A bot already on the bot model is left
-untouched. The daemon logs one stderr line with the number of bots moved and
+an entry of `PROVIDER_MODELS` and restarting the daemon moves every bot at
+start, before routines, watchers and the scheduler resume. A bot already on the
+active model and reasoning level is left untouched. (Signed out, only a bot on a
+model that is none of the pinned ones moves, to the default provider's.) The same
+move runs live on a sign-in, a sign-out and an `auth.setActiveProvider` pick. The daemon logs one stderr line with the number of bots moved and
 nothing else; `bots.list` then reports the new model for every bot. One reply
 that was in flight when the daemon stopped finishes its current request on the
 previous model — pi-durable fixes a request's model when it is prepared — while
@@ -221,10 +227,12 @@ Create a new bot backed by a fresh pi-durable conversation.
 }
 ```
 
-`model` is optional. Every bot is created on the single model `models.list`
-returns (`BOT_MODEL` in `daemon/src/models.ts`, `anthropic/claude-sonnet-5-5`
-today). Format: `"provider/modelId"`. That model, or no `model` at all, creates
-the bot on it; any other model is rejected with `bad_request`.
+`model` is optional and the app should leave it out. Every bot is created on the
+single model `models.list` returns (the active provider's). Format:
+`"provider/modelId"`. That model, or no `model` at all, creates the bot on it; the
+other provider's pinned model (a stale app mid-switch) is accepted and ignored,
+the bot still being created on the active model; any other model is rejected with
+`bad_request`.
 
 **Result** – the created bot object (same shape as `bots.list` items). Its
 `primary` is always `false`: only the daemon creates the primary bot.
@@ -338,19 +346,17 @@ The response is returned immediately; actual streaming events follow asynchronou
 
 **Auth failure** – if the provider has no usable credential (no stored credential,
 no ambient env var, or a failed OAuth refresh), `bots.send` returns
-`{ "accepted": false }` and immediately emits a `bot.error` event with
-`code: "auth_required"`. The app should show a login prompt rather than
-retrying the send.
+the rejection as the reply to the request itself, and emits **no** `bot.error`
+(that event is for generation failures only, so a rejected send never disturbs a
+reply that is already streaming):
 
 ```json
-{
-  "type": "event",
-  "event": "bot.error",
-  "botId": "2",
-  "code": "auth_required",
-  "message": "No credentials configured for provider \"anthropic\". Use auth.setApiKey or auth.login."
-}
+{ "accepted": false, "code": "auth_required", "providerId": "anthropic" }
 ```
+
+`providerId` is the bot's current provider. Only that send failed: the app marks
+that message failed, and shows its sign-in sheet only when `providerId` is the
+active provider, or when no provider is signed in. It should not retry the send.
 
 ---
 
@@ -374,7 +380,9 @@ Abort the current bot reply.
 
 ### `auth.status`
 
-Report the configured credential for each known provider. Never returns secrets.
+Report the configured credential for each pinned provider (`anthropic`, `openai`)
+and which one the bots run on. Never returns secrets. The app reads this on launch
+and reconnect; the `auth.changed` event carries the same shape afterwards.
 
 **Request**
 
@@ -391,10 +399,16 @@ Report the configured credential for each known provider. Never returns secrets.
       "providerId": "anthropic",
       "type": "api_key",
       "source": "stored"
-    }
-  ]
+    },
+    { "providerId": "openai", "type": null }
+  ],
+  "activeProvider": "anthropic"
 }
 ```
+
+`activeProvider` is `"anthropic"`, `"openai"` or `null` (nobody is signed in).
+Older daemons omit it. OpenAI is ChatGPT-OAuth only: it never reads an
+`OPENAI_API_KEY`, and a stored API key for it is not a sign-in (`type: null`).
 
 `type` is `"oauth"`, `"api_key"`, or `null` (not configured).  
 `source` indicates how the credential is resolved:
@@ -402,7 +416,22 @@ Report the configured credential for each known provider. Never returns secrets.
 - `"stored"` – a credential is persisted in `credentials.json`.
 - `"env"` – the provider reads an environment variable (e.g. `ANTHROPIC_API_KEY`); nothing is stored on disk.
 
-`source` is omitted when `type` is `null`.
+`source` is omitted when `type` is `null`. Signing out removes only the stored
+credential, so an `"env"` provider stays signed in; the app should disable Sign
+Out for it and say why.
+
+**Active provider rules.** Until the user picks one (`auth.setActiveProvider`), the
+most recent sign-in decides (re-auth of the older provider included). A pick sticks:
+a later sign-in, or re-auth, does not change it while the picked provider stays
+signed in. Signing out of the active provider moves the bots to the other provider
+if it is signed in (and drops the pick), else `activeProvider` becomes `null` and
+the bots stay on the model they have. The choice is kept in `provider-state.json`
+(mode 0600) in the data directory and is repaired against who is signed in at
+startup. Every change moves **all** bots at once, in the registry and the
+conversation, including their reasoning level; a reply already streaming finishes
+on the model it started on, and the next request of any bot (the next step of a
+tool turn, the next message, routines, bot exchanges) uses the new one. Each moved
+bot is announced with `bot.updated`.
 
 ---
 
@@ -420,10 +449,29 @@ so BOSSMAN introduces itself now if it never has (see
 **Request**
 
 ```json
-{ "id": "1", "type": "auth.login", "providerId": "anthropic", "loginType": "oauth" }
+{ "id": "1", "type": "auth.login", "providerId": "openai", "loginType": "oauth" }
 ```
 
-`loginType` is optional and defaults to `"oauth"`. Accepted values: `"oauth"` \| `"api_key"`.
+`loginType` is optional and defaults to `"oauth"`. Accepted values: `"oauth"` \| `"api_key"`
+(not for `openai`). An unknown `providerId`, or `api_key` for `openai`, is `bad_request`.
+
+`openai` is Sign in with ChatGPT: the same events as Claude's (`auth.url`, then an
+`auth.prompt` of kind `manual_code`, then `auth.info` progress). The daemon runs the
+login against a throwaway store, checks that the account's model list contains the
+pinned model (10 s timeout), and only then stores the credential, updates the active
+provider and moves the bots; `auth.completed` follows, then `auth.changed`. Cancelling,
+a failed check, or a login that is no longer current stores nothing and leaves the
+previous credential and pick untouched. `auth.cancel` after the credential is being
+stored answers `not_found`.
+
+Starting a login for a provider cancels any earlier login of that provider still
+waiting (it emits `auth.failed` with `code: "cancelled"`), and so does `auth.logout`
+of that provider; a login cancelled that way can never store its credential. If
+storing the credential or moving the bots fails, the previous credential and pick are
+restored and the login ends with `auth.failed` (no `auth.completed`, no
+`auth.changed`). `bot.updated` (moved bots), `auth.completed` and `auth.changed` are
+emitted in that order inside one serialized transition, so no other account change
+interleaves with them. A daemon without a login function answers `unavailable`.
 
 **Result**
 
@@ -489,6 +537,10 @@ credentials (see [The primary bot](#the-primary-bot-bossman)).
 { "id": "1", "type": "auth.setApiKey", "providerId": "anthropic", "apiKey": "sk-…" }
 ```
 
+An unknown `providerId` and `openai` (ChatGPT sign-in only) are rejected with
+`bad_request` before anything changes. The key becomes
+the active provider by the rules under [`auth.status`](#authstatus).
+
 **Result**
 
 ```json
@@ -499,7 +551,9 @@ credentials (see [The primary bot](#the-primary-bot-bossman)).
 
 ### `auth.logout`
 
-Remove the stored credential for a provider.
+Remove the stored credential for a provider and apply the active-provider rules
+(see [`auth.status`](#authstatus)). The reply is sent after the bots have moved and
+after the `auth.changed` event.
 
 **Request**
 
@@ -510,8 +564,40 @@ Remove the stored credential for a provider.
 **Result**
 
 ```json
-{ "loggedOut": true }
+{ "loggedOut": true, "activeProvider": "openai" }
 ```
+
+`activeProvider` is `"anthropic"`, `"openai"` or `null`. The `auth.changed` event
+is emitted before this reply; an app takes account state from the event (or from
+`auth.status`), not from this reply.
+
+If the sign-out fails part way (for example the state cannot be saved), the
+credential and the active-provider state are restored and an error is returned.
+
+---
+
+### `auth.setActiveProvider`
+
+Choose which signed-in provider the bots run on (an explicit pick, which sticks).
+Idempotent: picking the active provider moves nothing but still marks the pick.
+
+**Request**
+
+```json
+{ "id": "7", "type": "auth.setActiveProvider", "providerId": "openai" }
+```
+
+**Result** – sent after every bot was moved:
+
+```json
+{ "activeProvider": "openai", "moved": 4 }
+```
+
+Errors: `bad_request` (missing or unknown `providerId`), `not_signed_in` (the
+provider has no usable credential; nothing changes), `internal_error` (the bots
+could not all be moved; the pick is kept and the next account change or start
+retries the move). On success `auth.changed` is emitted before this reply; an app
+takes account state from the event, not from the reply.
 
 ---
 
@@ -1490,14 +1576,30 @@ Emitted when an unrecoverable error occurs during a run.
   "event": "bot.error",
   "botId": "2",
   "code": "auth_required",
-  "message": "Anthropic API key is missing or invalid."
+  "message": "Claude sign-in has expired or is missing.",
+  "providerId": "anthropic"
 }
 ```
 
 `code` values:
 
-- `"auth_required"` – missing or invalid credentials.
-- `"generation_failed"` – other model/generation failure.
+- `"auth_required"` – missing or invalid credentials. `providerId` names the
+  provider the failed request ran on, taken from the failed request itself; it is
+  omitted when the daemon cannot tell (never guessed), and then `message` is
+  `"Sign-in has expired or is missing."`. After a provider switch a request that
+  was already in flight can fail for the old provider: an app should show its
+  sign-in sheet only when `providerId` is the active provider (or absent while
+  signed out), but still show the failed message. Re-read `auth.status` first when
+  signed in, since the error can arrive before `auth.changed`. A rejected
+  `bots.send` precheck is not reported here; see [`bots.send`](#botssend).
+- `"not_eligible"` – ChatGPT answered `subscription_sharing_user_not_eligible`:
+  `"Your ChatGPT plan can't be used from other apps."` Not an auth failure: do not
+  loop through sign-in.
+- `"usage_limit"` – ChatGPT answered `subscription_sharing_usage_limit_exceeded`:
+  `"You've reached your ChatGPT usage limit."` No reset time is given.
+- `"generation_failed"` – other model/generation failure. A ChatGPT
+  `subscription_sharing_usage_unavailable` (503) is this code with
+  `"ChatGPT usage is temporarily unavailable. Try again."`; credentials are kept.
 
 `message` is always a stable, user-facing string. Raw upstream error strings
 (HTTP response bodies, provider error details) are never surfaced in this event.
@@ -1660,7 +1762,8 @@ For `"select"` prompts, `options` is an array of `{ id, label, description? }` o
 
 ### `auth.completed`
 
-The login flow succeeded and credentials are persisted.
+The login flow succeeded: the credential is stored, the active provider updated and
+the bots moved. `auth.changed` follows.
 
 ```json
 {
@@ -1682,20 +1785,55 @@ The login flow failed or was cancelled.
   "type": "event",
   "event": "auth.failed",
   "loginId": "<uuid>",
-  "message": "Login cancelled"
+  "message": "Login cancelled",
+  "code": "cancelled"
 }
 ```
 
 `message` is a stable, user-facing string. Raw upstream error text (HTTP bodies,
-OAuth token details) is never included. Possible values:
+OAuth token details) is never included. `code` is optional (absent on the older
+generic failures) and is one of:
 
-- `"Login cancelled"`
-- `"OAuth authentication failed. Please sign in again."`
-- `"Authentication failed. Check your credentials and try again."`
-- `"Login failed."`
+| `code`                | `message`                                                                    |
+| --------------------- | ---------------------------------------------------------------------------- |
+| `cancelled`           | `Login cancelled`                                                            |
+| `model_unavailable`   | `ChatGPT sign-in worked, but GPT-6.2 Sol isn't available for this account.`  |
+| `catalog_unavailable` | `Couldn't check ChatGPT's model list. Try again.`                            |
+| `port_in_use`         | `Port 1455 is in use. Finish or cancel the other sign-in and try again.`     |
+| `not_eligible`        | `Your ChatGPT plan doesn't allow signing in from other apps.`                |
+| `plan_usage_declined` | `ChatGPT sign-in needs permission to use your plan. Try again and allow it.` |
+| `failed`              | `Login failed.`                                                              |
+
+Other failures carry no `code` and one of `"OAuth authentication failed. Please sign in again."`,
+`"Authentication failed. Check your credentials and try again."` or `"Login failed."`.
+`model_unavailable` is only for a well-formed model list without the pinned model;
+a malformed list, timeout, non-200 or network error is `catalog_unavailable`. The
+authorization URL appears only in the `auth.url` event.
 
 After `auth.cancel`, any later resolution or rejection of the same `loginId`
 produces no further events.
+
+---
+
+### `auth.changed`
+
+The account state changed: a sign-in completed, an API key was stored, a sign-out,
+or an active-provider pick. Carries what `auth.status` returns. Emitted after the
+bots moved (their `bot.updated` events come first) and, for a login, after
+`auth.completed`. It is not emitted at startup: read `auth.status` on launch and
+reconnect.
+
+```json
+{
+  "type": "event",
+  "event": "auth.changed",
+  "providers": [
+    { "providerId": "anthropic", "type": "oauth", "source": "stored" },
+    { "providerId": "openai", "type": null }
+  ],
+  "activeProvider": "anthropic"
+}
+```
 
 ---
 

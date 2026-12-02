@@ -37,6 +37,66 @@ struct ConnectorsFeatureTests {
         }
     }
 
+    @Test("a newer reload cancels the one in flight, so only the latest completes")
+    func overlappingReloadsCancelEarlier() async {
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let calls = LockIsolated(0)
+        let store = TestStore(initialState: ConnectorsFeature.State()) {
+            ConnectorsFeature()
+        } withDependencies: { [sentry, notion] in
+            $0.daemonClient.connectorsList = {
+                let call = calls.withValue { $0 += 1; return $0 }
+                if call == 1 {
+                    for await _ in gate { break }
+                    return [sentry]
+                }
+                return [sentry, notion]
+            }
+        }
+
+        await store.send(.onAppear) { $0.isLoading = true }
+        await store.send(.reconnected)
+        await store.receive(\._loaded) {
+            $0.isLoading = false
+            $0.connectors = [self.sentry, self.notion]
+        }
+        release.yield()
+        await store.finish()
+    }
+
+    @Test("a reconnect clears the pending sign-in and replaces rows, keeping newer updates")
+    func reconnectResetsPane() async {
+        let stale = Connector(id: "sentry", name: "Sentry", status: .connecting)
+        let notion = Connector(id: "notion", name: "Notion", status: .connected)
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let store = TestStore(initialState: state([stale, notion], signingInID: "sentry")) {
+            ConnectorsFeature()
+        } withDependencies: {
+            $0.daemonClient.connectorsList = {
+                for await _ in gate { break }
+                return [Connector(id: "sentry", name: "Sentry", status: .signedOut),
+                        Connector(id: "notion", name: "Notion", status: .signedOut)]
+            }
+        }
+
+        await store.send(.reconnected) {
+            $0.signingInID = nil
+            $0.isLoading = true
+        }
+        // An update that lands while the list is in flight is newer than the list.
+        let newer = Connector(id: "notion", name: "Notion", status: .needsSignIn)
+        await store.send(.connectorUpdated(newer)) {
+            $0.connectors[id: "notion"] = newer
+            $0.updatedWhileLoading = ["notion"]
+        }
+        release.yield()
+        await store.receive(\._loaded) {
+            $0.isLoading = false
+            $0.updatedWhileLoading = []
+            $0.connectors[id: "sentry"] = Connector(id: "sentry", name: "Sentry", status: .signedOut)
+        }
+    }
+
     @Test("load failure shows the error")
     func loadFailure() async {
         let store = TestStore(initialState: ConnectorsFeature.State()) {

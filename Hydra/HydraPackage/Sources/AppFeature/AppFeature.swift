@@ -36,11 +36,27 @@ public struct AppFeature {
         public var hasLoadedBots: Bool = false
 
         // Child features
+        public var accounts = AccountsFeature.State()
+        public var connectors = ConnectorsFeature.State()
+        /// The Settings pane last viewed; persisted so Settings reopens on it.
+        @Shared(.appStorage("settingsPane")) public var settingsPane: SettingsPane = .accounts
         public var chat: ChatFeature.State?
         @Presents public var newBot: NewBotFeature.State?
         @Presents public var login: LoginFeature.State?
-        @Presents public var connectors: ConnectorsFeature.State?
+        /// The window that presents `login`; the other window's sheet stays closed.
+        public var loginHost: LoginHost = .main
+        /// Counts `auth.changed` events. An `auth.status` read records it when it starts and
+        /// is discarded if it moved, so a late reply cannot undo a newer event.
+        public var authEpoch: Int = 0
+        /// Whether the provider of a sheet cut short by a reconnect was signed out when the
+        /// daemon restarted. Only then does a signed-in status prove the login finished.
+        public var interruptedProviderWasSignedOut: Bool = false
         @Presents public var botDetails: BotDetailsFeature.State?
+
+        public enum LoginHost: Equatable, Sendable {
+            case main
+            case settings
+        }
 
         public enum DaemonStatus: Equatable {
             case connecting
@@ -65,7 +81,9 @@ public struct AppFeature {
             chat: ChatFeature.State? = nil,
             newBot: NewBotFeature.State? = nil,
             login: LoginFeature.State? = nil,
-            connectors: ConnectorsFeature.State? = nil,
+            loginHost: LoginHost = .main,
+            accounts: AccountsFeature.State = AccountsFeature.State(),
+            connectors: ConnectorsFeature.State = ConnectorsFeature.State(),
             botDetails: BotDetailsFeature.State? = nil
         ) {
             self.bots = bots
@@ -82,6 +100,8 @@ public struct AppFeature {
             self.chat = chat
             self.newBot = newBot
             self.login = login
+            self.loginHost = loginHost
+            self.accounts = accounts
             self.connectors = connectors
             self.botDetails = botDetails
         }
@@ -107,7 +127,12 @@ public struct AppFeature {
         case helloFailed(String)
         case botsLoaded([Bot])
         case botsLoadFailed(String)
-        case authStatusReceived(AuthStatusResult)
+        /// `epoch` is `authEpoch` when the read started (`nil`: apply unconditionally). A
+        /// reply that started before a newer `auth.changed` is discarded.
+        case authStatusReceived(AuthStatusResult, epoch: Int? = nil)
+        /// The answer to the `auth.status` re-read made for an `auth_required` error that
+        /// names `providerID` (`nil` status: the read failed).
+        case _authRequiredChecked(providerID: String, AuthStatusResult?, epoch: Int)
         case daemonEvent(DaemonEvent)
         case daemonStreamEnded
 
@@ -118,15 +143,19 @@ public struct AppFeature {
         // Menu / toolbar
         case newBotButtonTapped
         case newBotSheetDismissed
-        case signOutMenuItemTapped
         case connectorsMenuItemTapped
+        case settingsPaneSelected(SettingsPane)
+        /// The Settings window went away.
+        case settingsClosed
+        case _presentMainLogin
         case botDetailsSheetDismissed
 
         // Child features
         case chat(ChatFeature.Action)
         case newBot(PresentationAction<NewBotFeature.Action>)
         case login(PresentationAction<LoginFeature.Action>)
-        case connectors(PresentationAction<ConnectorsFeature.Action>)
+        case accounts(AccountsFeature.Action)
+        case connectors(ConnectorsFeature.Action)
         case botDetails(PresentationAction<BotDetailsFeature.Action>)
     }
 
@@ -149,6 +178,12 @@ public struct AppFeature {
     // MARK: - Body
 
     public var body: some Reducer<State, Action> {
+        Scope(state: \.accounts, action: \.accounts) {
+            AccountsFeature()
+        }
+        Scope(state: \.connectors, action: \.connectors) {
+            ConnectorsFeature()
+        }
         Reduce { state, action in
             reduceCore(into: &state, action: action)
         }
@@ -160,9 +195,6 @@ public struct AppFeature {
         }
         .ifLet(\.$login, action: \.login) {
             LoginFeature()
-        }
-        .ifLet(\.$connectors, action: \.connectors) {
-            ConnectorsFeature()
         }
         .ifLet(\.$botDetails, action: \.botDetails) {
             BotDetailsFeature()
@@ -218,7 +250,7 @@ public struct AppFeature {
 
         case .connectSucceeded:
             state.daemonStatus = .connected
-            return launchDaemonEffects()
+            return launchDaemonEffects(authEpoch: state.authEpoch)
 
         case .connectFailed(let message):
             state.daemonStatus = .error(message)
@@ -241,12 +273,10 @@ public struct AppFeature {
             state.daemonStatus = .error(state.terminalDaemonError ?? message)
             return .none
 
-        case .authStatusReceived(let status):
-            let hasCredential = status.providers.contains { $0.type != nil }
-            state.isSignedIn = hasCredential
-            if !hasCredential {
-                state.login = LoginFeature.State()
-            }
+        case .authStatusReceived(let status, let epoch):
+            // A snapshot older than an `auth.changed` that has since arrived is stale.
+            if let epoch, epoch != state.authEpoch { return .none }
+            applyAuthStatus(status, into: &state)
             return .none
 
         // MARK: Navigation
@@ -282,14 +312,37 @@ public struct AppFeature {
             state.newBot = NewBotFeature.State()
             return .none
 
-        case .signOutMenuItemTapped:
-            state.isSignedIn = false
-            return .run { [daemonClient] _ in
-                _ = try? await daemonClient.authLogout("anthropic")
-            }
-
         case .connectorsMenuItemTapped:
-            state.connectors = ConnectorsFeature.State()
+            // The view opens the Settings window; this selects its pane.
+            state.$settingsPane.withLock { $0 = .connectors }
+            return .none
+
+        case .settingsClosed:
+            // A sign-in hosted by Settings cannot outlive its window: cancel it, and if
+            // that leaves the app signed out, offer the chooser in the main window.
+            guard state.login != nil, state.loginHost == .settings else { return .none }
+            let loginID = state.login?.loginID
+            state.login = nil
+            state.loginHost = .main
+            // The chooser is presented by a follow-up action: the dismissal must settle
+            // first, so the closed sheet's in-flight login start is cancelled (and its
+            // late id cancelled) rather than answered into the new chooser.
+            let rePresent: Effect<Action> = state.isSignedIn ? .none : .send(._presentMainLogin)
+            guard let loginID else { return rePresent }
+            return .merge(
+                rePresent,
+                .run { [daemonClient] _ in _ = try? await daemonClient.authCancel(loginID) }
+            )
+
+        case ._presentMainLogin:
+            if !state.isSignedIn, state.login == nil {
+                state.login = LoginFeature.State()
+                state.loginHost = .main
+            }
+            return .none
+
+        case .settingsPaneSelected(let pane):
+            state.$settingsPane.withLock { $0 = pane }
             return .none
 
         case .botDetailsSheetDismissed:
@@ -316,10 +369,26 @@ public struct AppFeature {
             recordBotRequestIDs(messages, into: &state)
             return .none
 
-        case .chat(.delegate(.authRequired)):
-            state.isSignedIn = false
-            state.login = LoginFeature.State()
+        case .chat(.delegate(.authRequired(let providerID))):
+            return requestLogin(forProvider: providerID, into: &state)
+
+        case ._authRequiredChecked(let providerID, let status, let epoch):
+            // A superseded read is dropped entirely: its decision was made on old state.
+            guard epoch == state.authEpoch else { return .none }
+            if let status { applyAuthStatus(status, into: &state) }
+            showLoginIfNeeded(forProvider: providerID, into: &state)
             return .none
+
+        case .accounts(.delegate(.statusRefreshRequested)):
+            return authStatusEffect(epoch: state.authEpoch)
+
+        case .accounts(.delegate(.signInRequested(let provider))):
+            // One sign-in at a time. A sheet that is only an idle chooser is taken over by
+            // Settings; one with a live OAuth attempt is never interrupted.
+            if let login = state.login, !login.isIdleChooser { return .none }
+            if state.login == nil { state.login = LoginFeature.State() }
+            state.loginHost = .settings
+            return .send(.login(.presented(.signInButtonTapped(provider))))
 
         case .chat(.delegate(.botChatRequested(let botID))):
             // A "Messaged <bot>" row opens the recipient's chat, exactly as a sidebar row or
@@ -376,7 +445,7 @@ public struct AppFeature {
             }
             return .none
 
-        case .chat, .newBot, .login, .connectors, .botDetails:
+        case .chat, .newBot, .login, .accounts, .connectors, .botDetails:
             return .none
         }
     }
@@ -455,14 +524,14 @@ public struct AppFeature {
             guard state.chat?.botID == botID else { return .none }
             return .send(.chat(.activityChanged(activity)))
 
-        case .botError(let botID, let code, let message, let background):
+        case .botError(let botID, let code, let message, let background, let providerID):
             var effects: [Effect<Action>] = []
+            // The failed message is shown in the chat whatever happens to the sheet.
             if state.chat?.botID == botID {
                 effects.append(.send(.chat(.botErrorReceived(code: code, message: message, background: background))))
             }
             if code == "auth_required" {
-                state.isSignedIn = false
-                state.login = LoginFeature.State()
+                effects.append(requestLogin(forProvider: providerID, into: &state))
             }
             return effects.isEmpty ? .none : .merge(effects)
 
@@ -492,22 +561,25 @@ public struct AppFeature {
             guard activeLoginID == nil || activeLoginID == loginID else { return .none }
             return .send(.login(.presented(.completed(loginID: loginID, providerID: providerID))))
 
-        case .authFailed(let loginID, let message):
+        case .authFailed(let loginID, let message, let code):
             guard state.login != nil else { return .none }
             let activeLoginID = state.login?.loginID
             guard activeLoginID == nil || activeLoginID == loginID else { return .none }
-            return .send(.login(.presented(.loginFailed(loginID: loginID, message: message))))
+            return .send(.login(.presented(.loginFailed(loginID: loginID, message: message, code: code))))
+
+        case .authChanged(let status):
+            state.authEpoch += 1
+            applyAuthStatus(status, into: &state)
+            return .none
 
         case .authInfo:
             return .none
 
         case .connectorSignInURL(let connectorID, let url):
-            guard state.connectors != nil else { return .none }
-            return .send(.connectors(.presented(.signInURLReceived(connectorID: connectorID, url: url))))
+            return .send(.connectors(.signInURLReceived(connectorID: connectorID, url: url)))
 
         case .connectorUpdated(let connector):
-            guard state.connectors != nil else { return .none }
-            return .send(.connectors(.presented(.connectorUpdated(connector))))
+            return .send(.connectors(.connectorUpdated(connector)))
 
         case .routinesChanged(let botID, let revision):
             // Only the bot whose details sheet is open cares; the sheet refetches its own list.
@@ -554,7 +626,19 @@ public struct AppFeature {
                         await send(.botsLoadFailed(error.localizedDescription))
                     }
                 },
+                // Accounts may have changed while the daemon was down; `auth.changed` is
+                // not replayed.
+                authStatusEffect(epoch: state.authEpoch),
             ]
+            // The Connectors pane is only worth resetting once it has loaded (otherwise it
+            // loads fresh when it appears).
+            if !state.connectors.connectors.isEmpty || state.connectors.isLoading {
+                effects.append(.send(.connectors(.reconnected)))
+            }
+            if let login = state.login {
+                state.interruptedProviderWasSignedOut = login.provider.map { !state.accounts.isSignedIn($0) } ?? false
+                effects.append(.send(.login(.presented(.daemonReconnected))))
+            }
             // Notify the chat feature so it clears transient state and reloads history.
             if state.chat != nil {
                 effects.append(.send(.chat(.reconnected)))
@@ -618,7 +702,7 @@ public struct AppFeature {
         return .send(.botSelected(mainBot.id))
     }
 
-    private func launchDaemonEffects() -> Effect<Action> {
+    private func launchDaemonEffects(authEpoch: Int) -> Effect<Action> {
         .merge(
             .run { [daemonClient] send in
                 let stream = daemonClient.events()
@@ -647,15 +731,70 @@ public struct AppFeature {
                 }
             },
 
-            .run { [daemonClient] send in
-                do {
-                    let status = try await daemonClient.authStatus()
-                    await send(.authStatusReceived(status))
-                } catch {
-                    // Non-critical; skip the login prompt if status check fails.
-                }
-            }
+            authStatusEffect(epoch: authEpoch)
         )
+    }
+
+    /// Reads `auth.status`. Non-critical: if it fails, the login prompt is skipped.
+    private func authStatusEffect(epoch: Int) -> Effect<Action> {
+        .run { [daemonClient] send in
+            if let status = try? await daemonClient.authStatus() {
+                await send(.authStatusReceived(status, epoch: epoch))
+            }
+        }
+    }
+
+    /// Applies the daemon's account report. Signing out of the last provider shows the
+    /// sign-in sheet; a sheet that is already open is never replaced.
+    private func applyAuthStatus(_ status: AuthStatusResult, into state: inout State) {
+        state.accounts.apply(status)
+        let hasCredential = status.providers.contains { $0.type != nil }
+        state.isSignedIn = hasCredential
+        // A sheet reset by a reconnect: if the provider it was attempting was signed out
+        // and is signed in now (the daemon stored the credential before it died), the
+        // sign-in succeeded. A re-auth of a provider that was already signed in proves
+        // nothing (the old credential may be what status reports): keep the retry prompt.
+        if let attempted = state.login?.interruptedProvider, state.interruptedProviderWasSignedOut,
+           state.accounts.isSignedIn(attempted) {
+            state.login = nil
+            state.loginHost = .main
+        }
+        if !hasCredential, state.login == nil {
+            state.login = LoginFeature.State()
+            state.loginHost = .main
+        }
+    }
+
+    /// The one place that decides whether an `auth_required` failure shows the sign-in
+    /// sheet. While signed out the sheet always shows. While signed in it shows only when
+    /// the error names the active provider — a request already in flight when the person
+    /// switched fails for the old one, whose bots now run elsewhere. The cached active
+    /// provider may be stale (the error can arrive before `auth.changed`), so a named
+    /// provider is checked against a fresh `auth.status`, which the daemon answers after
+    /// any switch in progress. An error that names no provider never shows the sheet
+    /// while signed in. A sheet that is already open stays.
+    private func requestLogin(forProvider providerID: String?, into state: inout State) -> Effect<Action> {
+        if !state.isSignedIn {
+            showLoginIfNeeded(forProvider: providerID, into: &state)
+            return .none
+        }
+        guard let providerID else { return .none }
+        let epoch = state.authEpoch
+        return .run { [daemonClient] send in
+            let status = try? await daemonClient.authStatus()
+            await send(._authRequiredChecked(providerID: providerID, status, epoch: epoch))
+        }
+    }
+
+    private func showLoginIfNeeded(forProvider providerID: String?, into state: inout State) {
+        let shouldShow = !state.isSignedIn
+            || (providerID != nil && providerID == state.accounts.activeProvider?.rawValue)
+        guard shouldShow else { return }
+        state.isSignedIn = false
+        if state.login == nil {
+            state.login = LoginFeature.State()
+            state.loginHost = .main
+        }
     }
 }
 
@@ -663,6 +802,7 @@ public struct AppFeature {
 
 public struct AppFeatureView: View {
     @Bindable var store: StoreOf<AppFeature>
+    @Environment(\.openSettings) private var openSettings
     private let newBotTip = NewBotTip()
 
     public init(store: StoreOf<AppFeature>) {
@@ -701,11 +841,8 @@ public struct AppFeatureView: View {
         ) { newBotStore in
             NewBotFeatureView(store: newBotStore)
         }
-        .sheet(item: $store.scope(state: \.login, action: \.login)) { loginStore in
+        .sheet(item: store.loginHost == .main ? $store.scope(state: \.login, action: \.login) : .constant(nil)) { loginStore in
             LoginFeatureView(store: loginStore)
-        }
-        .sheet(item: $store.scope(state: \.connectors, action: \.connectors)) { connectorsStore in
-            ConnectorsFeatureView(store: connectorsStore)
         }
         .sheet(
             item: $store.scope(state: \.botDetails, action: \.botDetails),
@@ -793,8 +930,10 @@ public struct AppFeatureView: View {
             }
             ToolbarItem {
                 Menu {
-                    Button("Connectors…") { store.send(.connectorsMenuItemTapped) }
-                    Button("Sign Out") { store.send(.signOutMenuItemTapped) }
+                    Button("Connectors…") {
+                        store.send(.connectorsMenuItemTapped)
+                        openSettings()
+                    }
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }

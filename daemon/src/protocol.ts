@@ -52,6 +52,11 @@ export type AuthSetApiKeyRequest = {
   apiKey: string;
 };
 export type AuthLogoutRequest = { id: string; type: "auth.logout"; providerId: string };
+export type AuthSetActiveProviderRequest = {
+  id: string;
+  type: "auth.setActiveProvider";
+  providerId: string;
+};
 
 // ─── Connector requests ──────────────────────────────────────────────────────
 
@@ -124,6 +129,7 @@ export type Request =
   | AuthCancelRequest
   | AuthSetApiKeyRequest
   | AuthLogoutRequest
+  | AuthSetActiveProviderRequest
   | ConnectorsListRequest
   | ConnectorsSignInRequest
   | ConnectorsSignOutRequest
@@ -228,7 +234,9 @@ export type BotMessageInfo = {
 /** One item `bots.history` returns: an ordinary message, or a bot-to-bot item. */
 export type HistoryItem = MessageInfo | BotMessageInfo;
 
-export type SendResult = { accepted: true };
+export type SendResult =
+  | { accepted: true }
+  | { accepted: false; code: "auth_required"; providerId: string };
 
 export type StopResult = { stopped: true };
 
@@ -247,7 +255,11 @@ export type AuthStatusEntry = {
   source?: "stored" | "env";
 };
 
-export type AuthStatusResult = { providers: AuthStatusEntry[] };
+export type AuthStatusResult = {
+  providers: AuthStatusEntry[];
+  /** The provider the bots run on; null when nobody is signed in. */
+  activeProvider: string | null;
+};
 export type AuthLoginResult = { loginId: string };
 
 // ─── Routine results ────────────────────────────────────────────────────────
@@ -409,6 +421,11 @@ export type BotErrorEvent = {
    * and when the daemon cannot tell (a run carried over from before it attached).
    */
   background?: boolean;
+  /**
+   * For `auth_required`: the provider the failed request ran on, when the daemon
+   * can tell. Absent otherwise; never guessed.
+   */
+  providerId?: string;
 };
 
 export type BotMessageEvent = {
@@ -500,6 +517,24 @@ export type AuthFailedEvent = {
   event: "auth.failed";
   loginId: string;
   message: string;
+  /**
+   * A stable class of failure the app can act on: model_unavailable,
+   * catalog_unavailable, port_in_use, cancelled, not_eligible,
+   * plan_usage_declined or failed. Absent for the older generic failures.
+   */
+  code?: string;
+};
+
+/**
+ * Account state changed: a sign-in completed, a sign-out, an active-provider pick.
+ * Carries what `auth.status` returns, emitted after the bots moved and after
+ * `auth.completed`. The app also re-reads `auth.status` on launch and reconnect.
+ */
+export type AuthChangedEvent = {
+  type: "event";
+  event: "auth.changed";
+  providers: AuthStatusEntry[];
+  activeProvider: string | null;
 };
 
 // ─── Connector events ────────────────────────────────────────────────────────
@@ -545,6 +580,7 @@ export type ProtocolEvent =
   | AuthPromptEvent
   | AuthCompletedEvent
   | AuthFailedEvent
+  | AuthChangedEvent
   | ConnectorSignInUrlEvent
   | ConnectorUpdatedEvent;
 

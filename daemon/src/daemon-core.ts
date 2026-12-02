@@ -8,7 +8,7 @@
 
 import type { Context } from "@earendil-works/chord/context";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { AssistantEntry, Harness, UserEntry } from "@earendil-works/pi-durable";
+import { AssistantEntry, Harness, UserEntry, configure } from "@earendil-works/pi-durable";
 import type {
   Conversation,
   ConversationId,
@@ -21,8 +21,10 @@ import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import type { CredentialStore } from "@earendil-works/pi-ai";
 import { BotsRegistryDoc, metaToRecord, metaToBotInfo, recordToMeta } from "./docs.js";
 import type { BotRole, StoredBotMeta } from "./docs.js";
-import { BOT_MODEL } from "./models.js";
+import { PROVIDER_MODELS, supportsCredentialType } from "./models.js";
 import type { BotModel } from "./models.js";
+import { Accounts, NotSignedInError } from "./accounts.js";
+import type { ProviderStateStore } from "./active-provider.js";
 import { NO_REPLY, INTRO_MARKER, introPrompt } from "./system-prompt.js";
 import { BOSSMAN_NAME } from "./bossman.js";
 import type { BossmanExtension, BossmanHost } from "./bossman.js";
@@ -46,9 +48,9 @@ import type {
   AuthCancelRequest,
   AuthLoginRequest,
   AuthLogoutRequest,
+  AuthSetActiveProviderRequest,
   AuthRespondRequest,
   AuthSetApiKeyRequest,
-  AuthStatusEntry,
   BotInfo,
   BotsCreateRequest,
   BotsHistoryRequest,
@@ -88,9 +90,6 @@ import type { RoutineRecord, RoutineRunRecord, RoutineService } from "./routines
 import { MEMORY_ENTRY_KINDS, noEntryText } from "./memory.js";
 import type { AboutYouDocValue, AboutYouField, MemoryEntry, MemoryService } from "./memory.js";
 
-/** Provider IDs supported in v1: the bot model's provider. */
-const KNOWN_PROVIDERS = [BOT_MODEL.provider] as const;
-
 /**
  * The durable deduplication key of every bot's intro turn is INTRO_REQUEST_ID
  * (markers.ts): pi-durable scopes it to the conversation, so each bot is admitted
@@ -116,6 +115,9 @@ export class DaemonCore {
   private botsCache: Map<string, StoredBotMeta> = new Map();
   private readonly credentials: CredentialStore;
   private readonly authManager: AuthManager;
+  private readonly loginFn: LoginFn | undefined;
+  /** Sign-in state, the active provider and the serial queue that guards both. */
+  private readonly accounts: Accounts;
   /** Unsubscribes the `routines.changed` listener registered in `start()`. */
   private stopRoutineEvents: (() => void) | undefined;
   /** Unsubscribes the `memory.changed` / `aboutYou.changed` listener from `start()`. */
@@ -152,10 +154,12 @@ export class DaemonCore {
     /** Routines lifecycle service; when absent no routine reconciliation runs at startup. */
     private readonly routines?: RoutineService,
     /**
-     * The one model every bot runs on (default: BOT_MODEL). Injected so tests can
-     * run bots on the faux provider; production always takes the default.
+     * The pinned model of each provider, the default provider's first (default:
+     * PROVIDER_MODELS). Every bot runs on the active provider's. Injected so tests
+     * can run bots on faux providers; production always takes the default. A single
+     * model is a daemon with one provider.
      */
-    private readonly botModel: BotModel = BOT_MODEL,
+    botModels: BotModel | readonly BotModel[] = PROVIDER_MODELS,
     /**
      * Bot memory and the shared about-you fields; when absent the memory.* and
      * aboutYou.* commands report "unavailable" and no memory events are emitted.
@@ -174,14 +178,52 @@ export class DaemonCore {
      * recovered; the tool itself is bound with `useBotMessaging()`.
      */
     private readonly botMessages?: ExchangeService,
+    /** Where the active provider is remembered; in memory when absent. */
+    providerStateStore?: ProviderStateStore,
   ) {
     this.credentials = credentials ?? new InMemoryCredentialStore();
-    const effectiveLoginFn: LoginFn = loginFn ?? ((p, t, i) => this.piModels.login(p, t, i));
-    this.authManager = new AuthManager(effectiveLoginFn, emitFn, () => {
-      // A sign-in that completes is the first credentials in the usual case:
-      // BOSSMAN, created before the user signed in, introduces itself now.
-      void this.ensurePrimaryBotIntro();
+    this.accounts = new Accounts(
+      this.credentials,
+      Array.isArray(botModels) ? (botModels as readonly BotModel[]) : [botModels as BotModel],
+      providerStateStore,
+    );
+    this.accounts.useHost({
+      moveBots: (model, options) => this.moveBots(model, options),
+      changed: (snapshot) => {
+        if (!this.closing) this.emitFn({ type: "event", event: "auth.changed", ...snapshot });
+      },
     });
+    // Without a login function (tests that never sign in) a login cannot start: the
+    // daemon never signs in through the live Models store, which would bypass the
+    // verification and the claim at the credential mutation.
+    this.loginFn = loginFn;
+    this.authManager = new AuthManager(
+      (p, t, i) => this.loginFn!(p, t, i),
+      emitFn,
+      () => {
+        // A sign-in completed (the bots moved and auth.changed went out inside its
+        // transition): BOSSMAN, created before the user signed in, introduces itself.
+        void this.ensurePrimaryBotIntro();
+      },
+      async (providerId, credential, hooks) => {
+        try {
+          // Tracked by close()'s bounded join (the browser and catalog work before it
+          // is not), and never started or completed once shutdown has begun.
+          const published = await this.trackHook(() =>
+            this.accounts.publishCredential(providerId, credential, {
+              claim: () => !this.closing && hooks.claim(),
+              completed: () => {
+                if (!this.closing) hooks.completed();
+              },
+            }),
+          );
+          return published === true;
+        } catch (e: unknown) {
+          process.stderr.write(`[hydra-daemon] sign-in could not be saved (${describeError(e)})\n`);
+          throw e;
+        }
+      },
+    );
   }
 
   /**
@@ -348,9 +390,10 @@ export class DaemonCore {
       }
     }
 
-    // Move every bot onto this daemon's bot model before anything reads it:
-    // routines, chat and the scheduler all run on it from here on.
-    await this.reconcileBotModels();
+    // Repair the active provider against who is signed in, and move every bot onto
+    // its model before anything reads it: routines, chat and the scheduler all run
+    // on it from here on.
+    await this.accounts.start();
 
     // Every user has BOSSMAN.  It is created here, before routines recover and
     // watchers attach, so it is an ordinary bot from the first moment on.
@@ -404,59 +447,93 @@ export class DaemonCore {
   }
 
   /**
-   * Move every stored bot onto this daemon's bot model.
+   * Move every stored bot onto `model` (the active provider's pinned model).
    *
    * A bot's model lives in two places: its record in BotsRegistryDoc and its
-   * conversation's `pi.agent` model. Both must name the bot model, whatever
-   * provider they named before (Haiku, another provider, nothing at all): when
-   * either side differs, the conversation is configured to the bot model and
-   * the registry record is rewritten. A bot already on the bot model is left
-   * alone, so a start without a model change writes nothing — this is how a
-   * change to BOT_MODEL (models.ts) reaches the bots that already exist.
+   * conversation's `pi.agent` model, together with its reasoning level. All must
+   * name `model`, whatever they named before (Haiku, another provider, nothing at
+   * all): the bots that differ are configured and their records rewritten in ONE
+   * commit. A bot already on `model` is left alone, so a pass with nothing to
+   * move writes nothing. This is how a change in PROVIDER_MODELS (models.ts)
+   * reaches the bots that already exist, and how a sign-in or a pick in Settings
+   * moves every bot at once. With `onlyUnpinned`, only bots on a model that is
+   * none of the pinned ones move (a signed-out daemon leaves the rest alone).
    *
-   * Runs before routine recovery, watcher attach and `harness.resume()`, so
-   * nothing runs on the old model. Logs the number moved and nothing else.
+   * At startup it runs before routine recovery, watcher attach and
+   * `harness.resume()`, so nothing runs on the old model. It logs the number
+   * moved and nothing else; `announce` also emits `bot.updated` for each moved bot.
    *
-   * One edge case is accepted: a reply already in flight when the daemon
-   * stopped finishes its current request on the previous model. pi-durable
-   * fixes a request's model when it is prepared (harness/generation.js reads it
-   * from the generation task's checkpoint, not from `pi.agent`), and this move
-   * touches neither the checkpoint nor the task. Every request prepared after
-   * the move — the rest of that reply and everything later — uses the bot model.
-   * If the previous model is no longer in the catalogue, that one request fails
-   * with a model error instead of running on it.
+   * A reply in flight is never interrupted: pi-durable fixes a request's model
+   * and reasoning level when the request is prepared (harness/generation.js reads
+   * them from the generation task's checkpoint, not from `pi.agent`), and this
+   * move touches neither the checkpoint nor the task. That request finishes on
+   * the previous model; every request prepared after the move — the next step of
+   * a tool turn, the next message, routines, bot exchanges — uses `model`. If the
+   * previous provider is signed out by then, that one request may fail with
+   * `auth_required`.
    */
-  private async reconcileBotModels(): Promise<void> {
-    const { provider, modelId } = this.botModel;
-    let moved = 0;
+  private async moveBots(
+    model: BotModel,
+    options: { announce: boolean; onlyUnpinned?: boolean },
+  ): Promise<number> {
+    const { provider, modelId } = model;
+    const level = model.thinkingLevel ?? "off";
+    const pinned = (p: string | undefined, m: string | undefined): boolean =>
+      this.accounts.botModels.some((b) => b.provider === p && b.modelId === m);
+    const moves: string[] = [];
     for (const [convIdStr, meta] of this.botsCache) {
       const conv = await this.harness.conversation(Number(convIdStr) as ConversationId, this.ctx);
       // A registry record whose conversation is gone cannot be moved; leave it
       // for bots.list/bots.send to report as missing.
       if (!conv) continue;
-      const agentModel = (await conv.agent(this.ctx)).model;
-      const onBotModel =
+      const agent = await conv.agent(this.ctx);
+      const agentModel = agent.model;
+      const onModel =
         meta.provider === provider &&
         meta.modelId === modelId &&
         agentModel?.provider === provider &&
-        agentModel.modelId === modelId;
-      if (onBotModel) continue;
+        agentModel.modelId === modelId &&
+        (agent.thinkingLevel ?? "off") === level;
+      if (onModel) continue;
+      if (
+        options.onlyUnpinned &&
+        pinned(meta.provider, meta.modelId) &&
+        pinned(agentModel?.provider, agentModel?.modelId)
+      ) {
+        continue;
+      }
+      moves.push(convIdStr);
+    }
+    if (moves.length === 0) return 0;
 
-      await conv.configure({ model: { provider, modelId } }, this.ctx);
-      await this.harness.commit(async (tx) => {
-        const registry = await tx.doc(BotsRegistryDoc);
+    await this.harness.commit(async (tx) => {
+      const registry = await tx.doc(BotsRegistryDoc);
+      for (const convIdStr of moves) {
+        await configure(tx, Number(convIdStr) as ConversationId, {
+          model: { provider, modelId },
+          thinkingLevel: model.thinkingLevel ?? null,
+        });
         const record = registry.bots[convIdStr];
         if (record) {
           record["provider"] = provider;
           record["modelId"] = modelId;
         }
-      }, this.ctx);
-      this.botsCache.set(convIdStr, { ...meta, provider, modelId });
-      moved += 1;
+      }
+    }, this.ctx);
+
+    for (const convIdStr of moves) {
+      // Merge into the latest record: the watcher may have updated the preview and
+      // time while the sweep was running.
+      const latest = this.botsCache.get(convIdStr);
+      if (!latest) continue;
+      const moved = { ...latest, provider, modelId };
+      this.botsCache.set(convIdStr, moved);
+      if (options.announce && !this.closing) {
+        this.emitFn({ type: "event", event: "bot.updated", bot: metaToBotInfo(convIdStr, moved) });
+      }
     }
-    if (moved > 0) {
-      process.stderr.write(`[hydra-daemon] moved ${moved} bot(s) to the bot model\n`);
-    }
+    process.stderr.write(`[hydra-daemon] moved ${moves.length} bot(s) to the bot model\n`);
+    return moves.length;
   }
 
   /** Gracefully tear down all watchers. */
@@ -571,6 +648,8 @@ export class DaemonCore {
           return await this.cmdAuthSetApiKey(id, request);
         case "auth.logout":
           return await this.cmdAuthLogout(id, request);
+        case "auth.setActiveProvider":
+          return await this.cmdAuthSetActiveProvider(id, request);
         case "connectors.list":
           return this.cmdConnectorsList(id);
         case "connectors.signIn":
@@ -614,11 +693,12 @@ export class DaemonCore {
   }
 
   /**
-   * The one model every bot runs on, so every bot's model is the same and the
-   * app never shows a picker (it shows one only when several are listed).
+   * The one model every bot runs on (the active provider's), so every bot's model
+   * is the same and the app never shows a picker (it shows one only when several
+   * are listed).
    */
   private cmdModelsList(id: string): OkResponse<unknown> {
-    const { provider, modelId } = this.botModel;
+    const { provider, modelId } = this.accounts.effectiveModel();
     // The catalogue name is a display label; fall back to the model id when the
     // collection does not know the bot model (for example before a sign-in).
     const known = this.piModels
@@ -643,11 +723,11 @@ export class DaemonCore {
       return err(id, "bad_request", "name is required");
     }
 
-    const { provider, modelId } = this.botModel;
+    const { provider, modelId } = this.accounts.effectiveModel();
 
-    // Every bot runs on the bot model. A model the app sends must be that one —
-    // the app sends back what models.list gave it — so anything else is refused
-    // instead of silently ignored.
+    // Every bot runs on the active model. A model the app sends must be that one —
+    // the app sends back what models.list gave it — or another pinned model (a
+    // stale app mid-switch), which is ignored; anything else is refused.
     if (req.model) {
       const ref = parseModelRef(req.model);
       if (!ref) {
@@ -657,7 +737,10 @@ export class DaemonCore {
           `Invalid model reference: "${req.model}". Use "provider/modelId".`,
         );
       }
-      if (ref.provider !== provider || ref.modelId !== modelId) {
+      const pinned = this.accounts.botModels.some(
+        (m) => m.provider === ref.provider && m.modelId === ref.modelId,
+      );
+      if (!pinned) {
         return err(
           id,
           "bad_request",
@@ -672,7 +755,10 @@ export class DaemonCore {
     // Await admission only; generation runs asynchronously via BotWatcher.
     await this.submitIntro(conv, name);
 
-    return ok(id, bot);
+    // A switch during the intro admission may have moved the bot: answer from the
+    // latest record, as the announcements do.
+    const latest = this.botsCache.get(bot.id);
+    return ok(id, latest ? metaToBotInfo(bot.id, latest) : bot);
   }
 
   /**
@@ -692,48 +778,60 @@ export class DaemonCore {
     instructions: string;
     role?: BotRole;
   }): Promise<{ conv: Conversation; bot: BotInfo }> {
-    const { provider, modelId } = this.botModel;
-    const meta: StoredBotMeta = {
-      name,
-      role,
-      instructions,
-      provider,
-      modelId,
-      createdAt: new Date().toISOString(),
-      lastMessagePreview: "",
-      lastMessageAt: "",
-    };
-    const record = metaToRecord(meta);
+    // Created in the same queue as the sweep that moves bots on a provider switch,
+    // on the model that is active when the creation commits, so a bot created
+    // during a switch is never missed by it.
+    const { conv, meta } = await this.accounts.exclusive(async () => {
+      const model = this.accounts.effectiveModel();
+      const { provider, modelId } = model;
+      const meta: StoredBotMeta = {
+        name,
+        role,
+        instructions,
+        provider,
+        modelId,
+        createdAt: new Date().toISOString(),
+        lastMessagePreview: "",
+        lastMessageAt: "",
+      };
+      const record = metaToRecord(meta);
 
-    const conv = await this.harness.createConversation(
-      {
-        ownership: { kind: "ownerless" },
-        agent: {
-          model: { provider, modelId },
-          instructions,
-          // BOSSMAN's own extension is the one thing the daemon's default
-          // selection leaves out; the discovery extension and every other one
-          // come from it.  Select BOSSMAN's in the creating commit, so the
-          // conversation's first request already renders <bossman> and offers
-          // create_bot — and nothing else ever selects it.
-          ...(role === "primary" && this.primaryBotExtension
-            ? { extensions: { add: [this.primaryBotExtension] } }
-            : {}),
+      const conv = await this.harness.createConversation(
+        {
+          ownership: { kind: "ownerless" },
+          agent: {
+            model: { provider, modelId },
+            ...(model.thinkingLevel ? { thinkingLevel: model.thinkingLevel } : {}),
+            instructions,
+            // BOSSMAN's own extension is the one thing the daemon's default
+            // selection leaves out; the discovery extension and every other one
+            // come from it.  Select BOSSMAN's in the creating commit, so the
+            // conversation's first request already renders <bossman> and offers
+            // create_bot — and nothing else ever selects it.
+            ...(role === "primary" && this.primaryBotExtension
+              ? { extensions: { add: [this.primaryBotExtension] } }
+              : {}),
+          },
+          init: async (tx, convId) => {
+            const doc = await tx.doc(BotsRegistryDoc);
+            doc.bots[String(convId)] = record;
+          },
         },
-        init: async (tx, convId) => {
-          const doc = await tx.doc(BotsRegistryDoc);
-          doc.bots[String(convId)] = record;
-        },
-      },
-      this.ctx,
-    );
+        this.ctx,
+      );
 
-    this.botsCache.set(String(conv.id), meta);
-    const bot = metaToBotInfo(String(conv.id), meta);
+      this.botsCache.set(String(conv.id), meta);
+      return { conv, meta };
+    });
+    // The bot as of now: a switch may have moved it (and announced it) while the
+    // watcher attached, so the event and the response read the latest record.
+    const current = (): BotInfo =>
+      metaToBotInfo(String(conv.id), this.botsCache.get(String(conv.id)) ?? meta);
     // A creation that resumes after close began is committed and nothing more: no
     // watcher, no observer and no announcement start once the core is closing.
-    if (this.closing) return { conv, bot };
+    if (this.closing) return { conv, bot: current() };
     await this.attachWatcher(conv.id);
+    const bot = current();
     if (this.closing) return { conv, bot };
     this.emitFn({ type: "event", event: "bot.updated", bot });
     return { conv, bot };
@@ -761,7 +859,8 @@ export class DaemonCore {
       return;
     }
 
-    const provider = this.botsCache.get(String(conv.id))?.provider || this.botModel.provider;
+    const provider =
+      this.botsCache.get(String(conv.id))?.provider || this.accounts.effectiveModel().provider;
     const auth = await this.piModels.getAuth(provider).catch(() => undefined);
     if (!auth) return;
     if (this.closing) return;
@@ -943,19 +1042,39 @@ export class DaemonCore {
 
     // Check credentials before submitting – fail fast with a typed event rather
     // than relying on substring matching of task_failed messages.
-    const meta = this.botsCache.get(botId);
-    if (meta) {
-      const provider = meta.provider || this.botModel.provider;
-      const auth = await this.piModels.getAuth(provider).catch(() => undefined);
+    // The bot's provider can change while the credential is checked (a switch moves
+    // it); a send that fails on the old provider is checked again on the new one
+    // before it is rejected. The account queue is not held across getAuth.
+    const providerOf = (): string | undefined => {
+      const meta = this.botsCache.get(botId);
+      return meta ? meta.provider || this.accounts.effectiveModel().provider : undefined;
+    };
+    let provider = providerOf();
+    if (provider !== undefined) {
+      let auth = await this.piModels.getAuth(provider).catch(() => undefined);
+      // Before rejecting, wait for the account transition in progress (a sign-out
+      // deletes the credential before its sweep moves the bots) and look again.
+      // getAuth itself runs outside the queue.
+      for (let waited = false; !auth;) {
+        let next = providerOf();
+        if (next === provider && !waited) {
+          await this.accounts.exclusive(async () => {});
+          waited = true;
+          next = providerOf();
+          // The transition may have stored the credential without moving the bot.
+          if (next === provider) {
+            auth = await this.piModels.getAuth(provider).catch(() => undefined);
+            continue;
+          }
+        }
+        if (next === undefined || next === provider) break;
+        provider = next;
+        waited = false;
+        auth = await this.piModels.getAuth(provider).catch(() => undefined);
+      }
       if (!auth) {
-        this.emitFn({
-          type: "event",
-          event: "bot.error",
-          botId,
-          code: "auth_required",
-          message: `No credentials configured for provider "${provider}". Use auth.setApiKey or auth.login.`,
-        });
-        return ok(id, { accepted: false });
+        // Answered on the request itself (no bot.error): the send fails, nothing else.
+        return ok(id, { accepted: false, code: "auth_required", providerId: provider });
       }
     }
 
@@ -1021,18 +1140,7 @@ export class DaemonCore {
   // ─── Auth command handlers ─────────────────────────────────────────────────
 
   private async cmdAuthStatus(id: string): Promise<OkResponse<unknown>> {
-    const providers: AuthStatusEntry[] = [];
-    for (const providerId of KNOWN_PROVIDERS) {
-      const stored = await this.credentials.read(providerId);
-      if (stored) {
-        providers.push({ providerId, type: stored.type, source: "stored" });
-      } else if (providerId === "anthropic" && process.env["ANTHROPIC_API_KEY"]) {
-        providers.push({ providerId, type: "api_key", source: "env" });
-      } else {
-        providers.push({ providerId, type: null });
-      }
-    }
-    return ok(id, { providers });
+    return ok(id, await this.accounts.snapshot());
   }
 
   private cmdAuthLogin(id: string, req: AuthLoginRequest): OkResponse<unknown> | ErrResponse {
@@ -1040,9 +1148,16 @@ export class DaemonCore {
     if (!providerId || typeof providerId !== "string") {
       return err(id, "bad_request", "providerId is required");
     }
+    if (!this.accounts.providerIds.includes(providerId)) {
+      return err(id, "bad_request", `Unknown provider: ${providerId}`);
+    }
     if (loginType !== "oauth" && loginType !== "api_key") {
       return err(id, "bad_request", 'loginType must be "oauth" or "api_key"');
     }
+    if (!supportsCredentialType(providerId, loginType)) {
+      return err(id, "bad_request", `${providerId} does not support ${loginType} login`);
+    }
+    if (!this.loginFn) return err(id, "unavailable", "Sign-in is not available.");
     const loginId = this.authManager.startLogin(providerId, loginType);
     return ok(id, { loginId });
   }
@@ -1084,10 +1199,16 @@ export class DaemonCore {
     if (!apiKey || typeof apiKey !== "string") {
       return err(id, "bad_request", "apiKey is required");
     }
-    await this.credentials.modify(providerId, async () => ({
-      type: "api_key" as const,
-      key: apiKey,
-    }));
+    // An unknown id is refused before anything changes: it would otherwise be
+    // stored and could become the active provider without being listed.
+    if (!this.accounts.providerIds.includes(providerId)) {
+      return err(id, "bad_request", `Unknown provider: ${providerId}`);
+    }
+    if (!supportsCredentialType(providerId, "api_key")) {
+      return err(id, "bad_request", `${providerId} does not accept an API key`);
+    }
+    const outcome = await this.accountChange(id, () => this.accounts.setApiKey(providerId, apiKey));
+    if (!outcome.ok) return outcome.error;
 
     // The first credentials in the usual case: BOSSMAN, created before the user
     // signed in, introduces itself now (once — see `submitIntro`).
@@ -1104,8 +1225,52 @@ export class DaemonCore {
     if (!providerId || typeof providerId !== "string") {
       return err(id, "bad_request", "providerId is required");
     }
-    await this.credentials.delete(providerId);
-    return ok(id, { loggedOut: true });
+    // A login of this provider still waiting on the browser or the catalog check
+    // must not sign the user straight back in.
+    this.authManager.invalidate(providerId);
+    const outcome = await this.accountChange(id, () => this.accounts.logout(providerId));
+    if (!outcome.ok) return outcome.error;
+    return ok(id, { loggedOut: true, activeProvider: outcome.value.activeProvider });
+  }
+
+  private async cmdAuthSetActiveProvider(
+    id: string,
+    req: AuthSetActiveProviderRequest,
+  ): Promise<OkResponse<unknown> | ErrResponse> {
+    const { providerId } = req;
+    if (!providerId || typeof providerId !== "string") {
+      return err(id, "bad_request", "providerId is required");
+    }
+    if (!this.accounts.providerIds.includes(providerId)) {
+      return err(id, "bad_request", `Unknown provider: ${providerId}`);
+    }
+    const outcome = await this.accountChange(id, () => this.accounts.pick(providerId));
+    if (!outcome.ok) return outcome.error;
+    return ok(id, outcome.value);
+  }
+
+  /**
+   * Run an account change; it announces its own state inside its transition. A
+   * provider that is not signed in is `not_signed_in`; a move that could not
+   * converge is an error (an explicit pick is kept and the next change or start
+   * retries the move; a failed sign-in is rolled back).
+   */
+  private async accountChange<T>(
+    id: string,
+    change: () => Promise<T>,
+  ): Promise<{ ok: true; value: T } | { ok: false; error: ErrResponse }> {
+    try {
+      return { ok: true, value: await change() };
+    } catch (e: unknown) {
+      if (e instanceof NotSignedInError) {
+        return { ok: false, error: err(id, "not_signed_in", "That provider is not signed in.") };
+      }
+      process.stderr.write(`[hydra-daemon] account change failed (${describeError(e)})\n`);
+      return {
+        ok: false,
+        error: err(id, "internal_error", "Couldn't switch the bots to the new model. Try again."),
+      };
+    }
   }
 
   private cmdConnectorsList(id: string): OkResponse<unknown> | ErrResponse {

@@ -550,7 +550,7 @@ describe("OAuth login sequencing", () => {
 // ─── auth pre-check in bots.send ─────────────────────────────────────────────
 
 describe("bots.send auth pre-check", () => {
-  it("emits bot.error auth_required when no auth is configured for anthropic provider", async () => {
+  it("rejects the send with auth_required (no bot.error) when no auth is configured for anthropic provider", async () => {
     // Use a store with no credentials and no ANTHROPIC_API_KEY.
     const savedKey = process.env["ANTHROPIC_API_KEY"];
     delete process.env["ANTHROPIC_API_KEY"];
@@ -606,13 +606,7 @@ describe("bots.send auth pre-check", () => {
         instructions: "",
         model: "anthropic/claude-sonnet-5-5",
       });
-      // bots.create stores the model metadata; the bot is in the registry.
-      // bots.send will check getAuth("anthropic") which returns undefined → bot.error.
-      if (createRes.type !== "result") {
-        // The bot may fail to create if there's no anthropic provider; that's OK.
-        // Just skip.
-        return;
-      }
+      expect(createRes.type).toBe("result");
       const botId = (createRes as { result: { id: string } }).result.id;
 
       const sendRes = await core.handleRequest({
@@ -623,15 +617,12 @@ describe("bots.send auth pre-check", () => {
         clientMessageId: "cm-auth-check",
       });
 
-      // Either: accepted: false (auth pre-check failed) or error (bad provider)
-      // We expect { accepted: false } with a bot.error event.
-      if (sendRes.type === "result") {
-        expect((sendRes as { result: { accepted: boolean } }).result.accepted).toBe(false);
-        const authEvent = events.find(
-          (e) => e.event === "bot.error" && "code" in e && e.code === "auth_required",
-        );
-        expect(authEvent).toBeDefined();
-      }
+      expect(sendRes).toEqual({
+        id: "r2",
+        type: "result",
+        result: { accepted: false, code: "auth_required", providerId: "anthropic" },
+      });
+      expect(events.find((e) => e.event === "bot.error")).toBeUndefined();
 
       await rm(tmpDir, { recursive: true, force: true });
     } finally {
@@ -935,7 +926,7 @@ describe("AuthManager.cancelAll cancels active sessions silently", () => {
 
     const manager = new AuthManager(stubLogin, (ev) => events.push(ev));
     manager.startLogin("anthropic", "oauth");
-    manager.startLogin("anthropic", "oauth"); // two sessions
+    manager.startLogin("openai", "oauth"); // two sessions
 
     await new Promise<void>((r) => setTimeout(r, 20));
 

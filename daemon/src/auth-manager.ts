@@ -17,6 +17,8 @@ import type {
   Credential,
 } from "@earendil-works/pi-ai";
 import { ModelsError } from "@earendil-works/pi-ai";
+import { LOGIN_FAILURE_MESSAGES, classifyLoginError } from "./models.js";
+import type { LoginFailureCode } from "./models.js";
 import type { EmitFn } from "./daemon-core.js";
 import type {
   AuthCompletedEvent,
@@ -39,10 +41,26 @@ interface PendingPrompt {
   reject: (err: Error) => void;
 }
 
+/**
+ * Publishes a login's candidate credential: the daemon stores it, updates the
+ * active provider and moves the bots, inside one serialized transition.
+ * `claim()` is called at the credential mutation and returns false when the login
+ * is no longer current (cancelled, replaced, or its provider signed out); the
+ * publisher then stores nothing. `completed()` is called inside the transition,
+ * after the bots moved, and emits `auth.completed`. Resolves true when stored.
+ */
+export type PublishFn = (
+  providerId: string,
+  credential: Credential,
+  hooks: { claim: () => boolean; completed: () => void },
+) => Promise<boolean>;
+
 interface LoginSession {
   loginId: string;
   providerId: string;
   abort: AbortController;
+  /** True once the credential is being published: a cancel can no longer undo it. */
+  committing: boolean;
   pendingPrompt: PendingPrompt | undefined;
 }
 
@@ -55,9 +73,11 @@ export class AuthManager {
     /**
      * Called after `auth.completed` is emitted, with the provider that now has
      * credentials.  The login has already succeeded, so this is the daemon's
-     * chance to do what a first sign-in unlocks; it must not throw.
+     * chance to do what a sign-in unlocks; it must not throw.
      */
-    private readonly onCompleted?: (providerId: string) => void,
+    private readonly onCompleted?: (providerId: string) => void | Promise<void>,
+    /** Stores the credential a login produced; when absent the login function stored it. */
+    private readonly publish?: PublishFn,
   ) {}
 
   /**
@@ -66,12 +86,15 @@ export class AuthManager {
    * or auth.failed.
    */
   startLogin(providerId: string, type: AuthType): string {
+    // A new login for a provider replaces any earlier one still waiting on the user.
+    this.invalidate(providerId);
     const loginId = randomUUID();
     const abort = new AbortController();
     const session: LoginSession = {
       loginId,
       providerId,
       abort,
+      committing: false,
       pendingPrompt: undefined,
     };
     this.sessions.set(loginId, session);
@@ -147,18 +170,31 @@ export class AuthManager {
 
     // Run the login flow in the background; never await here.
     this.loginFn(providerId, type, interaction)
-      .then(() => {
+      .then(async (credential) => {
         // If the session was removed by cancel(), stay quiet
         // (auth.failed was already emitted by cancel()).
         if (!this.sessions.has(loginId)) return;
-        this.sessions.delete(loginId);
-        this.emitFn({
-          type: "event",
-          event: "auth.completed",
-          loginId,
-          providerId,
-        } satisfies AuthCompletedEvent);
-        this.onCompleted?.(providerId);
+        const completed = (): void => {
+          this.sessions.delete(loginId);
+          this.emitFn({
+            type: "event",
+            event: "auth.completed",
+            loginId,
+            providerId,
+          } satisfies AuthCompletedEvent);
+        };
+        if (this.publish) {
+          const claim = (): boolean => {
+            if (!this.sessions.has(loginId)) return false;
+            session.committing = true;
+            return true;
+          };
+          const published = await this.publish(providerId, credential, { claim, completed });
+          if (!published) return;
+        } else {
+          completed();
+        }
+        await this.onCompleted?.(providerId);
       })
       .catch((err: unknown) => {
         // If the session was already removed by cancel(), stay quiet.
@@ -166,7 +202,8 @@ export class AuthManager {
         this.sessions.delete(loginId);
         // Sanitize: never emit raw upstream error strings (they may embed HTTP
         // response bodies, URLs, or OAuth tokens).  Map to stable user messages.
-        const msg = sanitizeLoginError(err);
+        const code = classifyLoginError(err);
+        const msg = code ? LOGIN_FAILURE_MESSAGES[code] : sanitizeLoginError(err);
         // Log only the error class and code (not the message which may contain
         // secrets, HTTP bodies, or URLs).
         const errClass = err instanceof Error ? err.constructor.name : "Error";
@@ -177,6 +214,7 @@ export class AuthManager {
           event: "auth.failed",
           loginId,
           message: msg,
+          ...(code ? { code } : {}),
         } satisfies AuthFailedEvent);
       });
 
@@ -220,12 +258,24 @@ export class AuthManager {
   }
 
   /**
+   * Cancel every login of `providerId` that is still waiting (not yet being
+   * stored): a sign-out or a replacement login makes it stale. Each emits
+   * `auth.failed` (cancelled) like `cancel`.
+   */
+  invalidate(providerId: string): void {
+    for (const session of this.sessions.values()) {
+      if (session.providerId === providerId) this.cancel(session.loginId);
+    }
+  }
+
+  /**
    * Cancel an in-flight login. Emits auth.failed and returns true if a session
    * was found.
    */
   cancel(loginId: string): boolean {
     const session = this.sessions.get(loginId);
-    if (!session) return false;
+    // A login whose credential is already being published can no longer be undone.
+    if (!session || session.committing) return false;
     // Abort the interaction signal so any blocking network/callback-server waits stop.
     session.abort.abort();
     if (session.pendingPrompt) {
@@ -237,7 +287,8 @@ export class AuthManager {
       type: "event",
       event: "auth.failed",
       loginId,
-      message: "Login cancelled",
+      message: LOGIN_FAILURE_MESSAGES.cancelled,
+      code: "cancelled" satisfies LoginFailureCode,
     } satisfies AuthFailedEvent);
     return true;
   }

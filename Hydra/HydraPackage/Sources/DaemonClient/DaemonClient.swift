@@ -37,13 +37,15 @@ public struct DaemonClient: Sendable {
     public var botsList: @Sendable () async throws -> [Bot]
     public var botsCreate: @Sendable (_ name: String, _ instructions: String, _ model: String?) async throws -> Bot
     public var botsHistory: @Sendable (_ botID: String) async throws -> [Message]
-    public var botsSend: @Sendable (_ botID: String, _ text: String, _ clientMessageID: String) async throws -> Bool
+    public var botsSend: @Sendable (_ botID: String, _ text: String, _ clientMessageID: String) async throws -> SendResult
     public var botsStop: @Sendable (_ botID: String) async throws -> Bool
     public var authStatus: @Sendable () async throws -> AuthStatusResult
     public var authLogin: @Sendable (_ providerID: String, _ loginType: String?) async throws -> String
     public var authRespond: @Sendable (_ loginID: String, _ promptID: String, _ value: String) async throws -> Bool
     public var authCancel: @Sendable (_ loginID: String) async throws -> Bool
-    public var authLogout: @Sendable (_ providerID: String) async throws -> Bool
+    public var authLogout: @Sendable (_ providerID: String) async throws -> AuthLogoutResult
+    /// Picks which signed-in provider the bots run on.
+    public var authSetActiveProvider: @Sendable (_ providerID: String) async throws -> SetActiveProviderResult
     public var connectorsList: @Sendable () async throws -> [Connector]
     public var connectorsSignIn: @Sendable (_ connectorID: String) async throws -> Bool
     public var connectorsSignOut: @Sendable (_ connectorID: String) async throws -> Bool
@@ -102,6 +104,9 @@ extension DaemonClient: DependencyKey {
             },
             authCancel: { loginID in try await controller.authCancel(loginID: loginID) },
             authLogout: { providerID in try await controller.authLogout(providerID: providerID) },
+            authSetActiveProvider: { providerID in
+                try await controller.authSetActiveProvider(providerID: providerID)
+            },
             connectorsList: { try await controller.connectorsList() },
             connectorsSignIn: { connectorID in try await controller.connectorsSignIn(connectorID: connectorID) },
             connectorsSignOut: { connectorID in try await controller.connectorsSignOut(connectorID: connectorID) },
