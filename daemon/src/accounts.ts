@@ -163,9 +163,11 @@ export class Accounts {
           return credential;
         });
         if (!captured) return false;
-        await this.apply({ kind: "signedIn", providerId });
-        // Built before completion is declared: a failing read rolls the sign-in back.
+        await this.saveNext({ kind: "signedIn", providerId });
+        // Every fallible read happens before the bot sweep, so a failure rolls back
+        // with no bot moved. Built before completion is declared.
         snapshot = await this.snapshotNow();
+        await this.converge(true);
       } catch (e: unknown) {
         if (captured) await this.rollback(providerId, previous, previousState);
         throw e;
@@ -255,6 +257,11 @@ export class Accounts {
 
   /** Persist the next state first, then move the bots; the state survives a failed move. */
   private async apply(event: ProviderEvent): Promise<number> {
+    await this.saveNext(event);
+    return this.converge(true);
+  }
+
+  private async saveNext(event: ProviderEvent): Promise<void> {
     const signedIn = await this.signedInSet();
     const next = nextState(this.state, event, signedIn, this.providerIds);
     if (!sameState(next, this.state)) {
@@ -263,7 +270,6 @@ export class Accounts {
       this.state = next;
       this.stateDirty = false;
     }
-    return this.converge(true);
   }
 
   /** Move every bot onto the active model, whether or not the state changed. */

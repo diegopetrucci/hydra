@@ -1201,6 +1201,7 @@ struct AppFeatureTests {
             $0.loginHost = .main
         }
         await store.receive(\._presentMainLogin) { $0.login = LoginFeature.State() }
+        await store.finish()
         #expect(cancelled.value == ["login-1"])
     }
 
@@ -1577,6 +1578,7 @@ struct AppFeatureTests {
 
     @Test("closing Settings while signed in just cancels the sign-in")
     func settingsClosedSignedIn() async {
+        let cancelled = LockIsolated<[String]>([])
         var login = LoginFeature.State()
         login.loginID = "login-1"
         let store = TestStore(
@@ -1589,12 +1591,17 @@ struct AppFeatureTests {
         ) {
             AppFeature()
         } withDependencies: {
-            $0.daemonClient.authCancel = { _ in true }
+            $0.daemonClient.authCancel = { id in
+                cancelled.withValue { $0.append(id) }
+                return true
+            }
         }
         await store.send(.settingsClosed) {
             $0.login = nil
             $0.loginHost = .main
         }
+        await store.finish()
+        #expect(cancelled.value == ["login-1"])
     }
 
     @Test("closing Settings with no login, or a main-hosted one, does nothing")

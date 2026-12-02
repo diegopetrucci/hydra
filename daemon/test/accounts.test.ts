@@ -1214,7 +1214,8 @@ describe("bots.create", () => {
 describe("review regressions", () => {
   it("a snapshot that cannot be read rolls the sign-in back before auth.completed", async () => {
     const fx = await setup();
-    await fx.createBot("One");
+    const bot = await fx.createBot("One");
+    const before = await agentOf(fx.harness, bot);
     fx.core["accounts"]["snapshotNow"] = async () => {
       throw new Error("store read failed");
     };
@@ -1224,6 +1225,7 @@ describe("review regressions", () => {
     expect(names(fx.events)).not.toContain("auth.completed");
     expect(names(fx.events)).not.toContain("auth.changed");
     expect(await fx.credentials.read(B)).toBeUndefined();
+    expect(await agentOf(fx.harness, bot)).toBe(before);
   });
 
   it("a sign-out whose save fails restores the credential and the state", async () => {
