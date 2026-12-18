@@ -42,7 +42,7 @@ For full validation, follow `VALIDATING.md`.
 All commands run from `daemon/`.
 
 ```bash
-# Requires Node >=22.23.4 <23 || >=24.22.1 <25 || >=26.12.1 <27 (patched October 2026).
+# Requires Node >=22.23.4 <23 || >=24.22.1 <25 || >=26.15.1 <27.
 # Install dependencies (once, or after package.json changes)
 npm ci
 
@@ -111,7 +111,7 @@ cd HydraPackage && swift test
 > **Signing note**: automatic signing (team L746MNXFYJ). No extra flags needed for local builds.
 > **Node path**: resolved from `HYDRA_NODE` env var, then UserDefaults key `HYDRA_NODE`,
 > then `/opt/homebrew/bin/node`, then `/usr/local/bin/node`. The daemon rejects
-> versions outside `>=22.23.4 <23 || >=24.22.1 <25 || >=26.12.1 <27`; see `VALIDATING.md`.
+> versions outside `>=22.23.4 <23 || >=24.22.1 <25 || >=26.15.1 <27`; see `VALIDATING.md`.
 > **Daemon path**: resolved from `HYDRA_DAEMON` env var, else derived from `#filePath` at
 > build time → `<repo>/daemon/dist/daemon.mjs`. Run `npm run build` in `daemon/` first.
 

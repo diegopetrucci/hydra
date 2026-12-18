@@ -4,8 +4,8 @@ Use this document as the repository reference for final validation.
 
 ## Daemon (`daemon/`)
 
-Use a patched Node.js runtime: `>=22.23.4 <23 || >=24.22.1 <25 || >=26.12.1 <27`
-(the engines of `@diegopetrucci/pi-web-access`). Other majors and prereleases are
+Use a patched Node.js runtime: `>=22.23.4 <23 || >=24.22.1 <25 || >=26.15.1 <27`
+for the Node 26 JSON parser fix in [CVE-2026-143945](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability). Other majors and prereleases are
 unsupported. Check `node --version` before installing or validating; npm's engine
 warning alone does not enforce this policy.
 
@@ -50,7 +50,7 @@ Use a `/tmp` derived-data path. Do not run the UI tests: they launch the app wit
 
 ## CI
 
-`.github/workflows/ci.yml` runs lint and formatting on Node 22.23.4, plus typecheck, build and tests on Node 22.23.4, 24.22.1 and 26.12.1, on pull requests and pushes to `main`. After pushing, watch them until green.
+`.github/workflows/ci.yml` runs lint and formatting on Node 22.23.4, plus typecheck, build and tests on Node 22.23.4, 24.22.1 and 26.15.1, on pull requests and pushes to `main`. After pushing, watch them until green.
 
 ## Final validation guidance
 
