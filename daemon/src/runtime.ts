@@ -2,7 +2,15 @@
  * Keep the Node 22 and 24 security minimums. Node 26 needs the V8 JSON
  * parser fix for CVE-2026-143945 before the daemon reads input.
  */
-export const NODE_REQUIREMENT = ">=22.23.4 <23 || >=24.22.1 <25 || >=26.15.1 <27";
+export const NODE_FLOORS = [
+  [22, 23, 4],
+  [24, 22, 1],
+  [26, 15, 1],
+] as const satisfies readonly [major: number, minor: number, patch: number][];
+
+export const NODE_REQUIREMENT = NODE_FLOORS.map(
+  ([major, minor, patch]) => `>=${major}.${minor}.${patch} <${major + 1}`,
+).join(" || ");
 
 export function isSupportedNode(version: string): boolean {
   const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
@@ -10,12 +18,8 @@ export function isSupportedNode(version: string): boolean {
   const major = Number(match[1]);
   const minor = Number(match[2]);
   const patch = Number(match[3]);
-  const floor = new Map<number, [number, number]>([
-    [22, [23, 4]],
-    [24, [22, 1]],
-    [26, [15, 1]],
-  ]).get(major);
+  const floor = NODE_FLOORS.find(([line]) => line === major);
   if (!floor) return false;
-  const [minMinor, minPatch] = floor;
+  const [, minMinor, minPatch] = floor;
   return minor > minMinor || (minor === minMinor && patch >= minPatch);
 }
