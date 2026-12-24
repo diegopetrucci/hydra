@@ -4,10 +4,10 @@ Use this document as the repository reference for final validation.
 
 ## Daemon (`daemon/`)
 
-Use a patched Node.js runtime: `>=22.23.4 <23 || >=24.22.1 <25 || >=26.15.1 <27`
-for the Node 26 JSON parser fix in [CVE-2026-143945](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability). Other majors and prereleases are
-unsupported. Check `node --version` before installing or validating; npm's engine
-warning alone does not enforce this policy.
+Before installing or validating, run `npm pkg get engines.node` in `daemon/`.
+Check that `node --version` falls within that range. Hydra rejects prereleases.
+The Node 26 minimum includes the JSON parser fix for
+[CVE-2026-143945](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability).
 
 Dependencies install from the lockfile with `npm ci`, never from a loose install. Full validation runs from `daemon/`:
 
@@ -50,7 +50,10 @@ Use a `/tmp` derived-data path. Do not run the UI tests: they launch the app wit
 
 ## CI
 
-`.github/workflows/ci.yml` runs lint and formatting on Node 22.23.4, plus typecheck, build and tests on Node 22.23.4, 24.22.1 and 26.15.1, on pull requests and pushes to `main`. After pushing, watch them until green.
+On pull requests and pushes to `main`, `.github/workflows/ci.yml` runs lint and
+formatting on the oldest supported Node version. It runs typecheck, build and
+tests on the minimum version of each supported major. After pushing, watch
+the checks until green.
 
 ## Final validation guidance
 
@@ -61,6 +64,11 @@ The architect puts the exact ordered shell steps in the final-validation `tk` ti
 See the "Manual checks" list in `AGENTS.md`.
 
 ## Node runtime floor
+
+`NODE_FLOORS` in `daemon/src/runtime.ts` defines the minimum versions in ascending
+order. When changing a minimum, update `engines.node` in `daemon/package.json`,
+refresh the lockfile and update the CI versions. `daemon/test/runtime.test.ts`
+checks all three against `NODE_FLOORS`.
 
 The [October 2026 Node security release](https://nodejs.org/en/blog/vulnerability/october-2026-security-releases)
 fixes native Brotli decoding (CVE-2026-111497), TLS issues and the

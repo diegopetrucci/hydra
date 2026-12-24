@@ -1,26 +1,23 @@
 import { describe, expect, it } from "vitest";
+import { parse } from "yaml";
 import { mkdtemp, cp, symlink, copyFile, rm, access } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { isSupportedNode, NODE_REQUIREMENT } from "../src/runtime.js";
+import { isSupportedNode, NODE_FLOORS, NODE_REQUIREMENT } from "../src/runtime.js";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 describe("Node security runtime requirement", () => {
-  it.each([
-    "22.23.4",
-    "22.23.5",
-    "22.24.0",
-    "24.22.1",
-    "24.22.2",
-    "24.23.0",
-    "26.15.1",
-    "26.15.2",
-    "26.16.0",
-  ])("accepts patched Node %s", (version) => {
-    expect(isSupportedNode(version)).toBe(true);
-  });
+  for (const [major, minor, patch] of NODE_FLOORS) {
+    it.each([
+      `${major}.${minor}.${patch}`,
+      `${major}.${minor}.${patch + 1}`,
+      `${major}.${minor + 1}.0`,
+    ])("accepts patched Node %s", (version) => {
+      expect(isSupportedNode(version)).toBe(true);
+    });
+  }
 
   it.each([
     "22.19.0",
@@ -46,13 +43,39 @@ describe("Node security runtime requirement", () => {
     expect(isSupportedNode(version)).toBe(false);
   });
 
-  it("keeps the npm requirement aligned", () => {
+  it("keeps the package and lockfile engines aligned with NODE_FLOORS", () => {
     const packageJson = JSON.parse(
       readFileSync(new URL("../package.json", import.meta.url), "utf8"),
-    ) as {
-      engines: { node: string };
-    };
+    );
+    const lockfile = JSON.parse(
+      readFileSync(new URL("../package-lock.json", import.meta.url), "utf8"),
+    );
     expect(packageJson.engines.node).toBe(NODE_REQUIREMENT);
+    expect(lockfile.packages[""].engines.node).toBe(NODE_REQUIREMENT);
+  });
+
+  it("keeps .github/workflows/ci.yml aligned with NODE_FLOORS", () => {
+    const { jobs } = parse(
+      readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8"),
+    );
+    const versions = NODE_FLOORS.map((floor) => floor.join("."));
+    const matrix = jobs.daemon.strategy.matrix;
+    expect(matrix.node).toEqual(versions);
+    for (const entry of [...(matrix.include ?? []), ...(matrix.exclude ?? [])]) {
+      expect(entry).not.toHaveProperty("node");
+    }
+
+    for (const [job, version] of Object.entries({
+      oxlint: versions[0],
+      oxfmt: versions[0],
+      daemon: "${{ matrix.node }}",
+    })) {
+      const steps: { uses?: string; with?: { "node-version"?: string } }[] = jobs[job].steps;
+      const setupVersions = steps
+        .filter((step) => step.uses?.startsWith("actions/setup-node@"))
+        .map((step) => step.with?.["node-version"]);
+      expect(setupVersions, job).toEqual([version]);
+    }
   });
 
   it.each(["22.23.3", "24.22.0", "26.15.0", "26.15.1-rc.1", "27.0.0"])(
